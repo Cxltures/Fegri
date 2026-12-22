@@ -3,11 +3,32 @@ if (not game:IsLoaded()) then
 end
 
 local ExecutorEnv = getgenv()
+local TeleportLoaderPath = "FatesTeleportLoader.lua"
 local ServerKey = tostring(game.PlaceId) .. ":" .. tostring(game.JobId)
 local PreviousRun = ExecutorEnv.FatesESPInstance
 if (type(PreviousRun) == "table") then
-    if (PreviousRun.ServerKey == ServerKey) then
+    if (PreviousRun.ServerKey == ServerKey and PreviousRun.Active ~= false) then
         return
+    end
+end
+
+local LoaderDisabled, LoaderDisableError = pcall(function()
+    if (type(writefile) == "function") then
+        writefile(TeleportLoaderPath, "return")
+    elseif (type(delfile) == "function") then
+        delfile(TeleportLoaderPath)
+    else
+        error("Executor has neither writefile nor delfile.")
+    end
+end)
+if (not LoaderDisabled) then
+    warn("[fates] Could not disable the old teleport loader: " .. tostring(LoaderDisableError))
+end
+
+if (type(PreviousRun) == "table") then
+    PreviousRun.Active = false
+    if (PreviousRun.RenderConnection) then
+        PreviousRun.RenderConnection:Disconnect()
     end
     if (typeof(PreviousRun.Gui) == "Instance" and PreviousRun.Gui.Parent) then
         pcall(function()
@@ -19,18 +40,19 @@ end
 local FatesRun = {
     ServerKey = ServerKey,
     Gui = nil,
+    Active = true,
+    RenderConnection = nil,
 }
 ExecutorEnv.FatesESPInstance = FatesRun
 
 local UILibrary = loadstring(game:HttpGet("https://raw.githubusercontent.com/fatesc/fates-esp/main/ui.lua"))();
-
-local PlaceId = game.PlaceId
 
 local Players = game:GetService("Players");
 local HttpService = game:GetService("HttpService");
 local Workspace = game:GetService("Workspace");
 local Teams = game:GetService("Teams")
 local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
 local RunService = game:GetService("RunService");
 
 local CurrentCamera = Workspace.CurrentCamera
@@ -54,6 +76,7 @@ local gsub = string.gsub
 local sub = string.sub
 local upper = string.upper
 local random = math.random
+local ClosestBodyPartOption = "Closest Body Part to Cursor"
 
 local DefaultSettings = {
     Esp = {
@@ -64,6 +87,8 @@ local DefaultSettings = {
         HealthBarEnabled = false,
         TracersEnabled = false,
         BoxEsp = false,
+        ChamsEnabled = false,
+        SkeletonEnabled = false,
         TeamColors = true,
         Thickness = 1.5,
         TracerThickness = 1.6,
@@ -82,6 +107,7 @@ local DefaultSettings = {
         Wallbang = false,
         ShowFov = false,
         Snaplines = true,
+        SnaplineTeamColorEnabled = false,
         ThirdPerson = false,
         FirstPerson = false,
         AimbotTargetMethod = "Closest Cursor",
@@ -92,12 +118,12 @@ local DefaultSettings = {
         FovTransparency = 1,
         FovSize = 150,
         FovColor = Color3new(1, 1, 1),
-        RainbowFov = false,
         Aimlock = "Head",
         SilentAimRedirect = "Head",
         BlacklistedTeams = {}
     },
     UIVisible = true,
+    CToLeftShiftEnabled = false,
     WindowPosition = UDim2.new(0.5, -200, 0.5, -139);
 
     Version = 1.2
@@ -176,16 +202,27 @@ local GetConfig = function()
             local LegacyTargetMethod = Decoded.Aimbot.ClosestCharacter and "Closest Player" or "Closest Cursor"
             Decoded.Aimbot.AimbotTargetMethod = Decoded.Aimbot.AimbotTargetMethod or LegacyTargetMethod
             Decoded.Aimbot.SilentAimTargetMethod = Decoded.Aimbot.SilentAimTargetMethod or LegacyTargetMethod
-            if (Decoded.Aimbot.RainbowFov == nil) then
-                Decoded.Aimbot.RainbowFov = DefaultSettings.Aimbot.RainbowFov
+            if (Decoded.Aimbot.Aimlock == "Closest Body Part") then
+                Decoded.Aimbot.Aimlock = ClosestBodyPartOption
             end
+            if (Decoded.Aimbot.SilentAimRedirect == "Closest Body Part") then
+                Decoded.Aimbot.SilentAimRedirect = ClosestBodyPartOption
+            end
+            Decoded.Aimbot.SnaplineTeamColorEnabled = Decoded.Aimbot.SnaplineTeamColorEnabled == true
+            Decoded.Aimbot.RainbowFov = nil
         end
         if (type(Decoded.Esp) == "table" and Decoded.Esp.HealthBarEnabled == nil) then
             Decoded.Esp.HealthBarEnabled = DefaultSettings.Esp.HealthBarEnabled
         end
+        if (type(Decoded.Esp) == "table") then
+            Decoded.Esp.ChamsEnabled = Decoded.Esp.ChamsEnabled == true
+            Decoded.Esp.SkeletonEnabled = Decoded.Esp.SkeletonEnabled == true
+        end
         if (Decoded.UIVisible == nil) then
             Decoded.UIVisible = DefaultSettings.UIVisible
         end
+        Decoded.CToLeftShiftEnabled = Decoded.CToLeftShiftEnabled == true
+        Decoded.LeftShiftToCEnabled = nil
         return Decoded;
     else
         local Encoded = HttpService:JSONEncode(EncodeConfig(DefaultSettings));
@@ -205,59 +242,229 @@ local function saveSettings()
     end
 end
 
+local CToLeftShiftActionName = "FatesCToLeftShift"
+local CToLeftShiftActive = false
+local LeftShiftDown = false
+local RemappedCDown = false
+local Keypress = ExecutorEnv.keypress
+local Keyrelease = ExecutorEnv.keyrelease
+local VirtualInputManager
+pcall(function()
+    VirtualInputManager = game:GetService("VirtualInputManager")
+end)
+
+local function sendLeftShift(IsPressed)
+    if (LeftShiftDown == IsPressed) then
+        return true
+    end
+
+    local Success, ErrorMessage
+    if (type(Keypress) == "function" and type(Keyrelease) == "function") then
+        Success, ErrorMessage = pcall(IsPressed and Keypress or Keyrelease, 0xA0)
+    else
+        Success, ErrorMessage = pcall(function()
+            if (not VirtualInputManager) then
+                error("This executor does not expose a supported key input API.")
+            end
+            VirtualInputManager:SendKeyEvent(IsPressed, Enum.KeyCode.LeftShift, false, game)
+        end)
+    end
+
+    if (not Success) then
+        warn("[fates] Could not send Left Shift input: " .. tostring(ErrorMessage))
+        return false
+    end
+    LeftShiftDown = IsPressed
+    return true
+end
+
+local function setCToLeftShiftEnabled(Enabled)
+    if (Enabled == CToLeftShiftActive) then
+        return true
+    end
+
+    if (Enabled) then
+        local Bound, ErrorMessage = pcall(function()
+            ContextActionService:BindActionAtPriority(
+                CToLeftShiftActionName,
+                function(_, InputState)
+                    if (InputState == Enum.UserInputState.Begin) then
+                        if (not sendLeftShift(true)) then
+                            return Enum.ContextActionResult.Pass
+                        end
+                        RemappedCDown = true
+                        return Enum.ContextActionResult.Sink
+                    elseif (RemappedCDown) then
+                        local Released = sendLeftShift(false)
+                        RemappedCDown = false
+                        return Released and Enum.ContextActionResult.Sink or Enum.ContextActionResult.Pass
+                    end
+                    return Enum.ContextActionResult.Pass
+                end,
+                false,
+                Enum.ContextActionPriority.High.Value + 1,
+                Enum.KeyCode.C
+            )
+        end)
+        if (not Bound) then
+            warn("[fates] Could not bind C to Left Shift: " .. tostring(ErrorMessage))
+            return false
+        end
+        CToLeftShiftActive = true
+    else
+        CToLeftShiftActive = false
+        RemappedCDown = false
+        ContextActionService:UnbindAction(CToLeftShiftActionName)
+        if (LeftShiftDown) then
+            if (not sendLeftShift(false)) then
+                warn("[fates] Left Shift may remain held until the executor releases simulated keys.")
+            end
+        end
+    end
+    return true
+end
+
+if (Settings.CToLeftShiftEnabled and not setCToLeftShiftEnabled(true)) then
+    Settings.CToLeftShiftEnabled = false
+    saveSettings()
+end
+
+UserInputService.WindowFocusReleased:Connect(function()
+    RemappedCDown = false
+    if (LeftShiftDown) then
+        sendLeftShift(false)
+    end
+end)
+
 local LocalPlayer = Players.LocalPlayer
 local Mouse = LocalPlayer:GetMouse();
 local MouseVector = Vector2new(Mouse.X, Mouse.Y);
 local Characters = {}
 
-type GameOverrides = {
-    GetCharacter: ((Player) -> Model?)?,
-    GetTeam: ((Player) -> Team?)?,
-}
-
-local CustomGet: {[number]: () -> GameOverrides} = {
-    [0] = function()
-        return {}
-    end
-}
-
-local Get: GameOverrides? = nil
-if (CustomGet[PlaceId]) then
-    Get = CustomGet[PlaceId]();
-end
-
-local GetCharacter = function(Player: Player): Model?
-    local GetCharacterOverride = Get and Get.GetCharacter
-    if (type(GetCharacterOverride) == "function") then
-        return GetCharacterOverride(Player);
-    end
-    return Player.Character
-end
-local CharacterAdded = function(Player, Callback)
-    if (Get) then
-        return
-    end
-    Player.CharacterAdded:Connect(Callback);
-end
-local CharacterRemoving = function(Player, Callback)
-    if (Get) then
-        return
-    end
-    Player.CharacterRemoving:Connect(Callback);
-end
-
-local GetTeam = function(Player: Player): Team?
-    local GetTeamOverride = Get and Get.GetTeam
-    if (type(GetTeamOverride) == "function") then
-        return GetTeamOverride(Player);
-    end
-    return Player.Team
-end
-
 local Drawings = {}
 
 local AimbotSettings = Settings.Aimbot
 local EspSettings = Settings.Esp
+
+local SkeletonR15Links = {
+    {"Head", "UpperTorso"},
+    {"UpperTorso", "LowerTorso"},
+    {"LowerTorso", "HumanoidRootPart"},
+    {"UpperTorso", "LeftUpperArm"},
+    {"LeftUpperArm", "LeftLowerArm"},
+    {"LeftLowerArm", "LeftHand"},
+    {"UpperTorso", "RightUpperArm"},
+    {"RightUpperArm", "RightLowerArm"},
+    {"RightLowerArm", "RightHand"},
+    {"LowerTorso", "LeftUpperLeg"},
+    {"LeftUpperLeg", "LeftLowerLeg"},
+    {"LeftLowerLeg", "LeftFoot"},
+    {"LowerTorso", "RightUpperLeg"},
+    {"RightUpperLeg", "RightLowerLeg"},
+    {"RightLowerLeg", "RightFoot"},
+}
+local SkeletonR15Parts = {
+    "Head", "UpperTorso", "LowerTorso", "HumanoidRootPart",
+    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+    "RightUpperArm", "RightLowerArm", "RightHand",
+    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+}
+local SkeletonR6Links = {
+    {"Head", "Torso"},
+    {"Torso", "HumanoidRootPart"},
+    {"Torso", "Left Arm"},
+    {"Torso", "Right Arm"},
+    {"Torso", "Left Leg"},
+    {"Torso", "Right Leg"},
+}
+local SkeletonR6Parts = {"Head", "Torso", "HumanoidRootPart", "Left Arm", "Right Arm", "Left Leg", "Right Leg"}
+
+local HidePlayerDrawings = function(PlayerDrawings)
+    PlayerDrawings.Text.Visible = false
+    PlayerDrawings.Box.Visible = false
+    PlayerDrawings.Tracer.Visible = false
+    PlayerDrawings.HealthBarBackground.Visible = false
+    PlayerDrawings.HealthBar.Visible = false
+    for _, Line in ipairs(PlayerDrawings.Skeleton.Lines) do
+        Line.Visible = false
+    end
+    if (PlayerDrawings.Highlight) then
+        PlayerDrawings.Highlight.Enabled = false
+    end
+end
+
+local RemoveDrawingObject = function(Object)
+    if (Object) then
+        Object.Visible = false
+        local Success, ErrorMessage = pcall(function()
+            Object:Remove()
+        end)
+        if (not Success) then
+            warn("[fates] Could not remove ESP drawing: " .. tostring(ErrorMessage))
+        end
+    end
+end
+
+local RemoveSkeletonDrawings = function(PlayerDrawings)
+    for _, Line in ipairs(PlayerDrawings.Skeleton.Lines) do
+        RemoveDrawingObject(Line)
+    end
+    table.clear(PlayerDrawings.Skeleton.Lines)
+    table.clear(PlayerDrawings.Skeleton.Positions)
+    PlayerDrawings.Skeleton.Mode = nil
+end
+
+local RemovePlayerDrawings = function(PlayerDrawings)
+    if (not PlayerDrawings) then
+        return
+    end
+    HidePlayerDrawings(PlayerDrawings)
+    RemoveDrawingObject(PlayerDrawings.Text)
+    RemoveDrawingObject(PlayerDrawings.Box)
+    RemoveDrawingObject(PlayerDrawings.Tracer)
+    RemoveDrawingObject(PlayerDrawings.HealthBarBackground)
+    RemoveDrawingObject(PlayerDrawings.HealthBar)
+    RemoveSkeletonDrawings(PlayerDrawings)
+    if (PlayerDrawings.Highlight) then
+        PlayerDrawings.Highlight:Destroy()
+        PlayerDrawings.Highlight = nil
+    end
+end
+
+local EnsureSkeletonDrawings = function(PlayerDrawings, Character)
+    local IsR15 = FindFirstChild(Character, "UpperTorso") ~= nil
+    local Mode = IsR15 and "R15" or "R6"
+    local Links = IsR15 and SkeletonR15Links or SkeletonR6Links
+    local PartNames = IsR15 and SkeletonR15Parts or SkeletonR6Parts
+    local Lines = PlayerDrawings.Skeleton.Lines
+    if (PlayerDrawings.Skeleton.Mode ~= Mode or #Lines ~= #Links) then
+        RemoveSkeletonDrawings(PlayerDrawings)
+        for Index = 1, #Links do
+            local Line = Drawing.new("Line")
+            Line.Thickness = 1
+            Line.Transparency = 1
+            Line.Visible = false
+            table.insert(Lines, Line)
+        end
+        PlayerDrawings.Skeleton.Mode = Mode
+    end
+    return Links, PartNames, Lines
+end
+
+local EnsurePlayerHighlight = function(PlayerDrawings)
+    local Highlight = PlayerDrawings.Highlight
+    if (not Highlight or not Highlight.Parent) then
+        Highlight = Instance.new("Highlight")
+        Highlight.Name = "FatesESPHighlight"
+        Highlight.FillTransparency = 0.65
+        Highlight.OutlineTransparency = 0
+        Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        Highlight.Parent = Workspace
+        PlayerDrawings.Highlight = Highlight
+    end
+    return Highlight
+end
 
 local FOV = Drawing.new("Circle");
 FOV.Color = AimbotSettings.FovColor
@@ -272,26 +479,19 @@ Snaplines.Thickness = .1
 Snaplines.Transparency = 1
 Snaplines.Visible = AimbotSettings.Snaplines
 
-table.insert(Drawings, FOV);
-table.insert(Drawings, Snaplines);
-
 local HandlePlayer = function(Player)
-    local Character = GetCharacter(Player);
+    local Character = Player.Character;
     if (Character) then
         Characters[Player] = Character
     end
-    CharacterAdded(Player, function(Char)
+    Player.CharacterAdded:Connect(function(Char)
         Characters[Player] = Char
     end);
-    CharacterRemoving(Player, function(Char)
+    Player.CharacterRemoving:Connect(function()
         Characters[Player] = nil
         local PlayerDrawings = Drawings[Player]
         if (PlayerDrawings) then
-            PlayerDrawings.Text.Visible = false
-            PlayerDrawings.Box.Visible = false
-            PlayerDrawings.Tracer.Visible = false
-            PlayerDrawings.HealthBarBackground.Visible = false
-            PlayerDrawings.HealthBar.Visible = false
+            HidePlayerDrawings(PlayerDrawings)
         end
     end);
 
@@ -332,10 +532,12 @@ local HandlePlayer = function(Player)
         Box = Box,
         HealthBarBackground = HealthBarBackground,
         HealthBar = HealthBar,
+        Skeleton = {Lines = {}, Mode = nil, Positions = {}},
+        Highlight = nil,
     }
 end
 
-for Index, Player in pairs(Players:GetPlayers()) do
+for _, Player in pairs(Players:GetPlayers()) do
     HandlePlayer(Player);
 end
 Players.PlayerAdded:Connect(function(Player)
@@ -344,31 +546,27 @@ end);
 
 Players.PlayerRemoving:Connect(function(Player)
     Characters[Player] = nil
-    local PlayerDrawings = Drawings[Player]
-    for Index, Drawing in pairs(PlayerDrawings or {}) do
-        Drawing.Visible = false
-    end
+    RemovePlayerDrawings(Drawings[Player])
     Drawings[Player] = nil
 end);
 
 local SetProperties = function(Properties)
-    for Player, PlayerDrawings in pairs(Drawings) do
-        if (type(Player) ~= "number") then
-            for Property, Value in pairs(Properties.Tracer or {}) do
-                PlayerDrawings.Tracer[Property] = Value
-            end
-            for Property, Value in pairs(Properties.Text or {}) do
-                PlayerDrawings.Text[Property] = Value
-            end
-            for Property, Value in pairs(Properties.Box or {}) do
-                PlayerDrawings.Box[Property] = Value
-            end
+    for _, PlayerDrawings in pairs(Drawings) do
+        for Property, Value in pairs(Properties.Tracer or {}) do
+            PlayerDrawings.Tracer[Property] = Value
+        end
+        for Property, Value in pairs(Properties.Text or {}) do
+            PlayerDrawings.Text[Property] = Value
+        end
+        for Property, Value in pairs(Properties.Box or {}) do
+            PlayerDrawings.Box[Property] = Value
         end
     end
 end
 
 
 local AimPartOptions: {string} = {
+    ClosestBodyPartOption,
     "Head",
     "Torso",
     "HumanoidRootPart",
@@ -378,6 +576,14 @@ local AimPartOptions: {string} = {
     "RightHand",
     "LeftFoot",
     "RightFoot",
+}
+
+local BodyPartNames = {
+    "Head", "UpperTorso", "Torso", "LowerTorso",
+    "LeftUpperArm", "LeftLowerArm", "LeftHand", "Left Arm",
+    "RightUpperArm", "RightLowerArm", "RightHand", "Right Arm",
+    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "Left Leg",
+    "RightUpperLeg", "RightLowerLeg", "RightFoot", "Right Leg",
 }
 
 local AimPartFallbacks: {[string]: {string}} = {
@@ -392,7 +598,28 @@ local AimPartFallbacks: {[string]: {string}} = {
     RightFoot = {"RightLowerLeg", "RightUpperLeg", "Right Leg", "Torso", "HumanoidRootPart"},
 }
 
-local GetAimPart = function(Character: Model, PartName: string): BasePart?
+local GetAimPart = function(Character: Model, PartName: string)
+    if (PartName == ClosestBodyPartOption or PartName == "Closest Body Part") then
+        local ClosestPart: BasePart? = nil
+        local ClosestProjection = nil
+        local ClosestDistance = math.huge
+        for _, BodyPartName in ipairs(BodyPartNames) do
+            local BodyPart = FindFirstChild(Character, BodyPartName)
+            if (BodyPart and BodyPart:IsA("BasePart")) then
+                local Projection, Visible = WorldToViewportPoint(CurrentCamera, BodyPart.Position)
+                if (Visible and Projection.Z > 1) then
+                    local Distance = (MouseVector - Vector2new(Projection.X, Projection.Y)).Magnitude
+                    if (Distance < ClosestDistance) then
+                        ClosestDistance = Distance
+                        ClosestPart = BodyPart
+                        ClosestProjection = Projection
+                    end
+                end
+            end
+        end
+        return ClosestPart, ClosestProjection, ClosestDistance
+    end
+
     local Part = FindFirstChild(Character, PartName)
     if (Part and Part:IsA("BasePart")) then
         return Part
@@ -406,44 +633,67 @@ local GetAimPart = function(Character: Model, PartName: string): BasePart?
     return nil
 end
 
-local GetScreenBounds = function(Character: Model)
-    local MinX, MinY = math.huge, math.huge
-    local MaxX, MaxY = -math.huge, -math.huge
-    local HasFrontCorner = false
+local IsFiniteProjection = function(Projection)
+    return Projection.Z > 1
+        and Projection.X == Projection.X
+        and Projection.Y == Projection.Y
+        and math.abs(Projection.X) < math.huge
+        and math.abs(Projection.Y) < math.huge
+end
+local IsUsableProjection = function(Projection, Viewport)
+    return IsFiniteProjection(Projection)
+        and math.abs(Projection.X) <= Viewport.X * 4
+        and math.abs(Projection.Y) <= Viewport.Y * 4
+end
+local GetMaxCoreDistance = function(Root: BasePart)
+    return math.max(6, Root.Size.Y * 4)
+end
 
-    for _, Part in ipairs(Character:GetChildren()) do
-        if (Part:IsA("BasePart")) then
-            for X = -1, 1, 2 do
-                for Y = -1, 1, 2 do
-                    for Z = -1, 1, 2 do
-                        local Corner = Part.CFrame:PointToWorldSpace(Vector3new(
-                            Part.Size.X * X / 2,
-                            Part.Size.Y * Y / 2,
-                            Part.Size.Z * Z / 2
-                        ))
-                        local Projected = WorldToViewportPoint(CurrentCamera, Corner)
-                        if (Projected.Z > 0) then
-                            HasFrontCorner = true
-                            MinX = math.min(MinX, Projected.X)
-                            MinY = math.min(MinY, Projected.Y)
-                            MaxX = math.max(MaxX, Projected.X)
-                            MaxY = math.max(MaxY, Projected.Y)
-                        end
-                    end
-                end
-            end
+local GetScreenBounds = function(Character: Model, Root: BasePart)
+    local Head = FindFirstChild(Character, "Head")
+    local Torso = FindFirstChild(Character, "UpperTorso") or FindFirstChild(Character, "Torso")
+    local MaxCoreDistance = GetMaxCoreDistance(Root)
+    local TopPart = Root
+    local WidthWorld = math.max(Root.Size.X, Root.Size.Z)
+
+    if (Head and Head:IsA("BasePart")) then
+        if ((Head.Position - Root.Position).Magnitude > MaxCoreDistance) then
+            return nil
         end
+        TopPart = Head
+        WidthWorld = math.max(WidthWorld, Head.Size.X, Head.Size.Z)
+    end
+    if (Torso and Torso:IsA("BasePart") and Torso ~= Root) then
+        if ((Torso.Position - Root.Position).Magnitude > MaxCoreDistance) then
+            return nil
+        end
+        WidthWorld = math.max(WidthWorld, Torso.Size.X, Torso.Size.Z)
     end
 
-    if (not HasFrontCorner) then
+    local TopPoint = TopPart.CFrame:PointToWorldSpace(Vector3new(0, TopPart.Size.Y / 2, 0))
+    local BottomPoint = Root.CFrame:PointToWorldSpace(Vector3new(0, -Root.Size.Y / 2, 0))
+    local CenterPoint = (TopPoint + BottomPoint) / 2
+    local HalfWidth = WidthWorld * 0.75
+    local CameraRight = CurrentCamera.CFrame.RightVector
+    local LeftPoint = CenterPoint - CameraRight * HalfWidth
+    local RightPoint = CenterPoint + CameraRight * HalfWidth
+    local TopProjection = WorldToViewportPoint(CurrentCamera, TopPoint)
+    local BottomProjection = WorldToViewportPoint(CurrentCamera, BottomPoint)
+    local LeftProjection = WorldToViewportPoint(CurrentCamera, LeftPoint)
+    local RightProjection = WorldToViewportPoint(CurrentCamera, RightPoint)
+    local Viewport = CurrentCamera.ViewportSize
+
+    if (not IsUsableProjection(TopProjection, Viewport)
+        or not IsUsableProjection(BottomProjection, Viewport)
+        or not IsUsableProjection(LeftProjection, Viewport)
+        or not IsUsableProjection(RightProjection, Viewport)) then
         return nil
     end
 
-    local Viewport = CurrentCamera.ViewportSize
-    MinX = math.clamp(MinX, 0, Viewport.X)
-    MinY = math.clamp(MinY, 0, Viewport.Y)
-    MaxX = math.clamp(MaxX, 0, Viewport.X)
-    MaxY = math.clamp(MaxY, 0, Viewport.Y)
+    local MinX = math.clamp(math.min(LeftProjection.X, RightProjection.X), 0, Viewport.X)
+    local MaxX = math.clamp(math.max(LeftProjection.X, RightProjection.X), 0, Viewport.X)
+    local MinY = math.clamp(math.min(TopProjection.Y, BottomProjection.Y), 0, Viewport.Y)
+    local MaxY = math.clamp(math.max(TopProjection.Y, BottomProjection.Y), 0, Viewport.Y)
 
     local Width = MaxX - MinX
     local Height = MaxY - MinY
@@ -451,33 +701,69 @@ local GetScreenBounds = function(Character: Model)
         return nil
     end
 
-    local MaxWidth = Viewport.X * 0.85
-    local MaxHeight = Viewport.Y * 0.85
-    if (Width > MaxWidth) then
-        local CenterX = (MinX + MaxX) / 2
-        MinX = math.max(0, CenterX - MaxWidth / 2)
-        MaxX = math.min(Viewport.X, CenterX + MaxWidth / 2)
-    end
-    if (Height > MaxHeight) then
-        local CenterY = (MinY + MaxY) / 2
-        MinY = math.max(0, CenterY - MaxHeight / 2)
-        MaxY = math.min(Viewport.Y, CenterY + MaxHeight / 2)
+    if (Width > Viewport.X * 0.4 or Height > Viewport.Y * 0.75) then
+        return nil
     end
 
     return MinX, MinY, MaxX, MaxY
 end
 
+local UpdateSkeleton = function(PlayerDrawings, Character, Color)
+    local Links, PartNames, Lines = EnsureSkeletonDrawings(PlayerDrawings, Character)
+    local Viewport = CurrentCamera.ViewportSize
+    local Positions = PlayerDrawings.Skeleton.Positions
+    table.clear(Positions)
+
+    for _, PartName in ipairs(PartNames) do
+        local Part = FindFirstChild(Character, PartName)
+        if (Part and Part:IsA("BasePart")) then
+            local Projection = WorldToViewportPoint(CurrentCamera, Part.Position)
+            if (IsFiniteProjection(Projection)
+                and Projection.X >= 0 and Projection.X <= Viewport.X
+                and Projection.Y >= 0 and Projection.Y <= Viewport.Y) then
+                Positions[PartName] = Vector2new(Projection.X, Projection.Y)
+            end
+        end
+    end
+
+    for Index, Link in ipairs(Links) do
+        local From = Positions[Link[1]]
+        local To = Positions[Link[2]]
+        local Line = Lines[Index]
+        if (From and To) then
+            Line.From = From
+            Line.To = To
+            Line.Color = Color
+            Line.Visible = true
+        else
+            Line.Visible = false
+        end
+    end
+end
+
+local EspUpdateInterval = 1 / 15
+local NextEspUpdate = 0
+local Locked, SwitchedCamera = false, false
 local GetClosestPlayerAndRender = function()
+    local CurrentTime = os.clock()
+    local UpdateEsp = CurrentTime >= NextEspUpdate
+    if (UpdateEsp) then
+        NextEspUpdate = CurrentTime + EspUpdateInterval
+    end
+    local NeedsAimbotTarget = (AimbotSettings.Enabled and Locked)
+        or (AimbotSettings.Snaplines and AimbotSettings.ShowFov)
+    local NeedsSilentAimTarget = AimbotSettings.SilentAim
     MouseVector = Vector2new(Mouse.X, Mouse.Y + Inset);
-    local ClosestAimbot = create(3);
-    local ClosestSilentAim = create(2);
+    local ClosestAimbot = create(4);
+    local ClosestSilentAim = create(3);
     local AimbotDistance = math.huge
     local SilentAimDistance = math.huge
+    Snaplines.Visible = false
+    Snaplines.Color = AimbotSettings.FovColor
 
     if (AimbotSettings.ShowFov) then
         FOV.Position = MouseVector
         FOV.Visible = true
-        Snaplines.Visible = false
     else
         FOV.Visible = false
     end
@@ -485,61 +771,100 @@ local GetClosestPlayerAndRender = function()
     local LocalRoot = Characters[LocalPlayer] and FindFirstChild(Characters[LocalPlayer], "HumanoidRootPart");
     for Player, Character in pairs(Characters) do
         if (Player == LocalPlayer) then continue; end
+        if (not UpdateEsp and not NeedsAimbotTarget and not NeedsSilentAimTarget) then
+            continue
+        end
         local PlayerDrawings = Drawings[Player]
         local PlayerRoot = FindFirstChild(Character, "HumanoidRootPart");
-        local PlayerTeam = GetTeam(Player);
+        local PlayerTeam = Player.Team;
         if (PlayerRoot) then
-            local Redirect = GetAimPart(Character, AimbotSettings.Aimlock);
+            local CharacterHumanoid = FindFirstChildWhichIsA(Character, "Humanoid")
+            if (CharacterHumanoid and (
+                CharacterHumanoid.Health <= 0
+                or CharacterHumanoid:GetState() == Enum.HumanoidStateType.Dead
+            )) then
+                HidePlayerDrawings(PlayerDrawings)
+                continue
+            end
+            local Head = FindFirstChild(Character, "Head")
+            if (Head and Head:IsA("BasePart")
+                and (Head.Position - PlayerRoot.Position).Magnitude > GetMaxCoreDistance(PlayerRoot)) then
+                HidePlayerDrawings(PlayerDrawings)
+                continue
+            end
+
+            local AimlockPartName = AimbotSettings.Aimlock
+            if ((AimlockPartName == ClosestBodyPartOption or AimlockPartName == "Closest Body Part")
+                and not NeedsAimbotTarget) then
+                AimlockPartName = "Head"
+            end
+            local Redirect, Tuple, ScreenDistance = GetAimPart(Character, AimlockPartName);
             if (not Redirect or not Redirect:IsA("BasePart")) then
-                PlayerDrawings.Text.Visible = false
-                PlayerDrawings.Box.Visible = false
-                PlayerDrawings.Tracer.Visible = false
-                PlayerDrawings.HealthBarBackground.Visible = false
-                PlayerDrawings.HealthBar.Visible = false
+                HidePlayerDrawings(PlayerDrawings)
                 continue;
             end
             local RedirectPos = Redirect.Position
-            local Tuple, Visible = WorldToViewportPoint(CurrentCamera, RedirectPos);
+            local Visible
+            if (Tuple) then
+                Visible = true
+            else
+                Tuple, Visible = WorldToViewportPoint(CurrentCamera, RedirectPos)
+            end
             local CharacterVec2 = Vector2new(Tuple.X, Tuple.Y);
-            local Vector2Magnitude = (MouseVector - CharacterVec2).Magnitude
+            ScreenDistance = ScreenDistance or (MouseVector - CharacterVec2).Magnitude
             local Vector3Magnitude = LocalRoot and LocalRoot:IsA("BasePart")
                 and (RedirectPos - LocalRoot.Position).Magnitude or math.huge
             local InRenderDistance = Vector3Magnitude <= EspSettings.RenderDistance
 
-            if (not Tfind(AimbotSettings.BlacklistedTeams, PlayerTeam)) then
-                local InFovRadius = Vector2Magnitude <= FOV.Radius
-                local AimbotCandidateDistance = AimbotSettings.AimbotTargetMethod == "Closest Player"
-                    and Vector3Magnitude or Vector2Magnitude
-                if (Visible and InFovRadius and AimbotCandidateDistance < AimbotDistance) then
-                    AimbotDistance = AimbotCandidateDistance
-                    ClosestAimbot = {Character, CharacterVec2, Redirect}
-                    if (AimbotSettings.Snaplines and AimbotSettings.ShowFov) then
-                        Snaplines.Visible = true
-                        Snaplines.From = MouseVector
-                        Snaplines.To = CharacterVec2
-                    else
-                        Snaplines.Visible = false
+            if (NeedsAimbotTarget or NeedsSilentAimTarget)
+                and not Tfind(AimbotSettings.BlacklistedTeams, PlayerTeam) then
+                if (NeedsAimbotTarget) then
+                    local InFovRadius = ScreenDistance <= FOV.Radius
+                    local AimbotCandidateDistance = (AimbotSettings.Aimlock == ClosestBodyPartOption
+                        or AimbotSettings.Aimlock == "Closest Body Part")
+                        and ScreenDistance
+                        or AimbotSettings.AimbotTargetMethod == "Closest Player"
+                        and Vector3Magnitude or ScreenDistance
+                    if (Visible and InFovRadius and AimbotCandidateDistance < AimbotDistance) then
+                        AimbotDistance = AimbotCandidateDistance
+                        ClosestAimbot = {Character, CharacterVec2, Redirect, Player}
                     end
                 end
 
-                local SilentRedirect = GetAimPart(Character, AimbotSettings.SilentAimRedirect)
-                if (SilentRedirect) then
-                    local SilentTuple, SilentVisible = WorldToViewportPoint(CurrentCamera, SilentRedirect.Position)
-                    local SilentVector = Vector2new(SilentTuple.X, SilentTuple.Y)
-                    local SilentScreenDistance = (MouseVector - SilentVector).Magnitude
-                    local SilentWorldDistance = LocalRoot and LocalRoot:IsA("BasePart")
-                        and (SilentRedirect.Position - LocalRoot.Position).Magnitude or math.huge
-                    local SilentCandidateDistance = AimbotSettings.SilentAimTargetMethod == "Closest Player"
-                        and SilentWorldDistance or SilentScreenDistance
-                    if (SilentVisible and SilentScreenDistance <= FOV.Radius and SilentCandidateDistance < SilentAimDistance) then
-                        SilentAimDistance = SilentCandidateDistance
-                        ClosestSilentAim = {Character, Player}
+                if (NeedsSilentAimTarget) then
+                    local SilentRedirect, SilentTuple, SilentScreenDistance
+                    if (AimbotSettings.SilentAimRedirect == AimlockPartName) then
+                        SilentRedirect, SilentTuple, SilentScreenDistance = Redirect, Tuple, ScreenDistance
+                    else
+                        SilentRedirect, SilentTuple, SilentScreenDistance =
+                            GetAimPart(Character, AimbotSettings.SilentAimRedirect)
+                    end
+                    if (SilentRedirect) then
+                        local SilentVisible
+                        if (SilentTuple) then
+                            SilentVisible = true
+                        else
+                            SilentTuple, SilentVisible = WorldToViewportPoint(CurrentCamera, SilentRedirect.Position)
+                        end
+                        local SilentVector = Vector2new(SilentTuple.X, SilentTuple.Y)
+                        SilentScreenDistance = SilentScreenDistance or (MouseVector - SilentVector).Magnitude
+                        local SilentWorldDistance = LocalRoot and LocalRoot:IsA("BasePart")
+                            and (SilentRedirect.Position - LocalRoot.Position).Magnitude or math.huge
+                        local SilentCandidateDistance = (AimbotSettings.SilentAimRedirect == ClosestBodyPartOption
+                            or AimbotSettings.SilentAimRedirect == "Closest Body Part")
+                            and SilentScreenDistance
+                            or AimbotSettings.SilentAimTargetMethod == "Closest Player"
+                            and SilentWorldDistance or SilentScreenDistance
+                        if (SilentVisible and SilentScreenDistance <= FOV.Radius and SilentCandidateDistance < SilentAimDistance) then
+                            SilentAimDistance = SilentCandidateDistance
+                            ClosestSilentAim = {Character, Player, SilentRedirect}
+                        end
                     end
                 end
             end
 
-            if (InRenderDistance and Visible and not Tfind(EspSettings.BlacklistedTeams, PlayerTeam)) then
-                local CharacterHumanoid = FindFirstChildWhichIsA(Character, "Humanoid") or { Health = 0, MaxHealth = 0 };
+            if (UpdateEsp and InRenderDistance and Visible and not Tfind(EspSettings.BlacklistedTeams, PlayerTeam)) then
+                CharacterHumanoid = CharacterHumanoid or { Health = 0, MaxHealth = 0 };
                 PlayerDrawings.Text.Text = format("%s\n%s%s",
                         EspSettings.NamesEnabled and (EspSettings.DisplayNamesEnabled and Player.DisplayName or Player.Name) or "",
                         EspSettings.DistanceEnabled and format("[%d]",
@@ -563,7 +888,7 @@ local GetClosestPlayerAndRender = function()
 
                 local BoundsLeft, BoundsTop, BoundsRight, BoundsBottom
                 if (EspSettings.BoxEsp or EspSettings.HealthBarEnabled) then
-                    BoundsLeft, BoundsTop, BoundsRight, BoundsBottom = GetScreenBounds(Character)
+                    BoundsLeft, BoundsTop, BoundsRight, BoundsBottom = GetScreenBounds(Character, PlayerRoot)
                 end
 
                 if (EspSettings.BoxEsp and BoundsLeft) then
@@ -587,17 +912,34 @@ local GetClosestPlayerAndRender = function()
                     PlayerDrawings.HealthBar.Color = Color3.fromHSV(HealthRatio * 0.33, 1, 1)
                 end
 
+                local TeamColor = EspSettings.Color
                 if (EspSettings.TeamColors) then
-                    local TeamColor;
                     if (PlayerTeam) then
                         local BrickTeamColor = PlayerTeam.TeamColor
                         TeamColor = BrickTeamColor.Color
                     else
                         TeamColor = Color3new(0.639216, 0.635294, 0.647059);
                     end
-                    PlayerDrawings.Text.Color = TeamColor
-                    PlayerDrawings.Box.Color = TeamColor
-                    PlayerDrawings.Tracer.Color = TeamColor
+                end
+                local EspColor = TeamColor
+                PlayerDrawings.Text.Color = EspColor
+                PlayerDrawings.Box.Color = EspColor
+                PlayerDrawings.Tracer.Color = EspColor
+                if (EspSettings.ChamsEnabled) then
+                    local Highlight = EnsurePlayerHighlight(PlayerDrawings)
+                    Highlight.Adornee = Character
+                    Highlight.FillColor = EspColor
+                    Highlight.OutlineColor = EspSettings.OutlineColor
+                    Highlight.Enabled = true
+                elseif (PlayerDrawings.Highlight) then
+                    PlayerDrawings.Highlight.Enabled = false
+                end
+                if (EspSettings.SkeletonEnabled) then
+                    UpdateSkeleton(PlayerDrawings, Character, EspColor)
+                else
+                    for _, Line in ipairs(PlayerDrawings.Skeleton.Lines) do
+                        Line.Visible = false
+                    end
                 end
 
                 PlayerDrawings.Text.Visible = true
@@ -605,29 +947,42 @@ local GetClosestPlayerAndRender = function()
                 PlayerDrawings.Tracer.Visible = EspSettings.TracersEnabled
                 PlayerDrawings.HealthBarBackground.Visible = EspSettings.HealthBarEnabled and BoundsLeft ~= nil
                 PlayerDrawings.HealthBar.Visible = EspSettings.HealthBarEnabled and BoundsLeft ~= nil
-            else
-                PlayerDrawings.Text.Visible = false
-                PlayerDrawings.Box.Visible = false
-                PlayerDrawings.Tracer.Visible = false
-                PlayerDrawings.HealthBarBackground.Visible = false
-                PlayerDrawings.HealthBar.Visible = false
+            elseif (UpdateEsp) then
+                HidePlayerDrawings(PlayerDrawings)
             end
-        else
-            PlayerDrawings.Text.Visible = false
-            PlayerDrawings.Box.Visible = false
-            PlayerDrawings.Tracer.Visible = false
-            PlayerDrawings.HealthBarBackground.Visible = false
-            PlayerDrawings.HealthBar.Visible = false
+        elseif (UpdateEsp) then
+            HidePlayerDrawings(PlayerDrawings)
         end
     end
 
+    if (AimbotSettings.Snaplines and AimbotSettings.ShowFov and ClosestAimbot[1]) then
+        local TargetCharacter = ClosestAimbot[1]
+        local TargetPart = ClosestAimbot[3]
+        local TargetPlayer = ClosestAimbot[4]
+        Snaplines.From = MouseVector
+        Snaplines.To = ClosestAimbot[2]
+        if (AimbotSettings.SnaplineTeamColorEnabled) then
+            local ObscuringParts = GetPartsObscuringTarget(
+                CurrentCamera,
+                {TargetPart.Position},
+                {LocalPlayer.Character, TargetCharacter}
+            )
+            if (#ObscuringParts == 0) then
+                local TargetTeam = TargetPlayer.Team
+                if (TargetTeam) then
+                    Snaplines.Color = TargetTeam.TeamColor.Color
+                end
+            end
+        end
+        Snaplines.Visible = true
+    end
+
     return ClosestAimbot[1], ClosestAimbot[2], ClosestAimbot[3],
-        ClosestSilentAim[1], ClosestSilentAim[2]
+        ClosestSilentAim[1], ClosestSilentAim[2], ClosestSilentAim[3]
 end
 
-local Locked, SwitchedCamera = false, false
 UserInputService.InputBegan:Connect(function(Inp)
-    if (AimbotSettings.Enabled and Inp.UserInputType == Enum.UserInputType.MouseButton2) then
+    if (FatesRun.Active and AimbotSettings.Enabled and Inp.UserInputType == Enum.UserInputType.MouseButton2) then
         Locked = true
         if (AimbotSettings.FirstPerson and LocalPlayer.CameraMode ~= Enum.CameraMode.LockFirstPerson) then
             LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson
@@ -644,22 +999,16 @@ UserInputService.InputEnded:Connect(function(Inp)
     end
 end);
 
-local ClosestCharacter, Vector, Aimlock, SilentAimCharacter, SilentAimPlayer;
+local ClosestCharacter, Vector, Aimlock, SilentAimCharacter, SilentAimPlayer, SilentAimTargetPart;
 local GetSilentAimPart = function(): BasePart?
-    if (not SilentAimCharacter) then
-        return nil
-    end
-    return GetAimPart(SilentAimCharacter, AimbotSettings.SilentAimRedirect)
+    return SilentAimTargetPart
 end
 
-RunService.RenderStepped:Connect(function()
-    ClosestCharacter, Vector, Aimlock, SilentAimCharacter, SilentAimPlayer = GetClosestPlayerAndRender();
-    if (AimbotSettings.RainbowFov) then
-        local Hue = (os.clock() * 0.15) % 1
-        local RainbowColor = Color3.fromHSV(Hue, 1, 1)
-        FOV.Color = RainbowColor
-        Snaplines.Color = RainbowColor
+local RenderConnection = RunService.RenderStepped:Connect(function()
+    if (not FatesRun.Active) then
+        return
     end
+    ClosestCharacter, Vector, Aimlock, SilentAimCharacter, SilentAimPlayer, SilentAimTargetPart = GetClosestPlayerAndRender();
     if (Locked and AimbotSettings.Enabled and ClosestCharacter and Vector and Aimlock) then
         if (AimbotSettings.FirstPerson) then
             if (getgenv().syn) then
@@ -672,6 +1021,7 @@ RunService.RenderStepped:Connect(function()
         end
     end
 end);
+FatesRun.RenderConnection = RenderConnection
 
 local Hooks = {
     HookedFunctions = {},
@@ -687,12 +1037,18 @@ local OldMetaMethods = Hooks.OldMetaMethods
 local randomised = random(1, 10);
 local randomisedVector = Vector3new(random(1, 10), random(1, 10), random(1, 10));
 Mouse.Move:Connect(function()
+    if (not FatesRun.Active) then
+        return
+    end
     randomised = random(1, 10);
     randomisedVector = Vector3new(random(1, 10), random(1, 10), random(1, 10));
 end);
 
 MetaMethodHooks.Index = function(...)
     local __Index = OldMetaMethods.__index
+    if (not FatesRun.Active) then
+        return __Index(...)
+    end
     local SilentAimPart = GetSilentAimPart()
 
     if (SilentAimPlayer and SilentAimCharacter and SilentAimPart and ... == Mouse and not checkcaller()) then
@@ -701,7 +1057,7 @@ MetaMethodHooks.Index = function(...)
             return __Index(...);
         end
 
-        local _Mouse, Index = ...
+        local _, Index = ...
         if (type(Index) == 'string') then
             Index = gsub(sub(Index, 0, 100), "%z.*", "");
         end
@@ -741,6 +1097,9 @@ end
 
 MetaMethodHooks.Namecall = function(...)
     local __Namecall = OldMetaMethods.__namecall
+    if (not FatesRun.Active) then
+        return __Namecall(...)
+    end
     local self = ...
     local Method = gsub(getnamecallmethod() or "", "^%l", upper);
     local Hooked = HookedFunctions[Method]
@@ -758,6 +1117,9 @@ end
 
 HookedFunctions.Raycast = {Workspace, Workspace.Raycast, function(...)
     local OldRaycast = HookedFunctions.Raycast[4]
+    if (not FatesRun.Active) then
+        return OldRaycast(...)
+    end
     local World, Origin = ...
     local SilentAimPart = GetSilentAimPart()
     if (World == Workspace and typeof(Origin) == "Vector3"
@@ -778,7 +1140,7 @@ HookedFunctions.Raycast = {Workspace, Workspace.Raycast, function(...)
     return OldRaycast(...)
 end};
 
-for Index, Function in pairs(HookedFunctions) do
+for _, Function in pairs(HookedFunctions) do
     Function[4] = hookfunction(Function[2], Function[3]);
 end
 
@@ -791,6 +1153,7 @@ local EspSettingsUI = ESP.NewSection("Esp");
 local TracerSettingsUI = ESP.NewSection("Tracers");
 local SilentAim = AimbotPage.NewSection("Silent Aim");
 local AimbotUI = AimbotPage.NewSection("Aimbot");
+local ControlsUI = AimbotPage.NewSection("Controls");
 
 EspSettingsUI.Toggle("Show Names", EspSettings.NamesEnabled, function(Callback)
     EspSettings.NamesEnabled = Callback
@@ -810,6 +1173,27 @@ end);
 EspSettingsUI.Toggle("Box Esp", EspSettings.BoxEsp, function(Callback)
     EspSettings.BoxEsp = Callback
     SetProperties({ Box = { Visible = Callback } });
+end);
+EspSettingsUI.Toggle("Chams", EspSettings.ChamsEnabled, function(Callback)
+    EspSettings.ChamsEnabled = Callback
+    if (not Callback) then
+        for _, PlayerDrawings in pairs(Drawings) do
+            if (PlayerDrawings.Highlight) then
+                PlayerDrawings.Highlight:Destroy()
+                PlayerDrawings.Highlight = nil
+            end
+        end
+    end
+    saveSettings()
+end);
+EspSettingsUI.Toggle("Skeleton ESP", EspSettings.SkeletonEnabled, function(Callback)
+    EspSettings.SkeletonEnabled = Callback
+    if (not Callback) then
+        for _, PlayerDrawings in pairs(Drawings) do
+            RemoveSkeletonDrawings(PlayerDrawings)
+        end
+    end
+    saveSettings()
 end);
 EspSettingsUI.Slider("Render Distance", { Min = 0, Max = 50000, Default = math.clamp(EspSettings.RenderDistance, 0, 50000), Step = 10 }, function(Callback)
     EspSettings.RenderDistance = Callback
@@ -923,16 +1307,8 @@ AimbotUI.Toggle("Show Fov", AimbotSettings.ShowFov, function(Callback)
 end);
 AimbotUI.ColorPicker("Fov Color", AimbotSettings.FovColor, function(Callback)
     AimbotSettings.FovColor = Callback
-    AimbotSettings.RainbowFov = false
     FOV.Color = Callback
     Snaplines.Color = Callback
-end);
-AimbotUI.Toggle("Rainbow FOV", AimbotSettings.RainbowFov, function(Callback)
-    AimbotSettings.RainbowFov = Callback
-    if (not Callback) then
-        FOV.Color = AimbotSettings.FovColor
-        Snaplines.Color = AimbotSettings.FovColor
-    end
 end);
 AimbotUI.Slider("Fov Size", {Min = 1, Max = 500, Default = AimbotSettings.FovSize, Step = 1}, function(Callback)
     AimbotSettings.FovSize = Callback
@@ -940,6 +1316,14 @@ AimbotUI.Slider("Fov Size", {Min = 1, Max = 500, Default = AimbotSettings.FovSiz
 end);
 AimbotUI.Toggle("Enable Snaplines", AimbotSettings.Snaplines, function(Callback)
     AimbotSettings.Snaplines = Callback
+end);
+AimbotUI.Toggle("Team Color When Shootable", AimbotSettings.SnaplineTeamColorEnabled, function(Callback)
+    AimbotSettings.SnaplineTeamColorEnabled = Callback
+end);
+ControlsUI.Toggle("Remap physical C to Left Shift", Settings.CToLeftShiftEnabled, function(Callback)
+    local Enabled = setCToLeftShiftEnabled(Callback)
+    Settings.CToLeftShiftEnabled = Enabled and Callback or false
+    saveSettings()
 end);
 Window.SetPosition(Settings.WindowPosition);
 
@@ -955,12 +1339,37 @@ else
 end
 
 UserInputService.InputBegan:Connect(function(Input, GameProcessed)
-    if (not GameProcessed and Input.KeyCode == Enum.KeyCode.LeftBracket) then
+    if (FatesRun.Active and not GameProcessed and Input.KeyCode == Enum.KeyCode.LeftBracket) then
         MainUI.UI.Enabled = not MainUI.UI.Enabled
         Settings.UIVisible = MainUI.UI.Enabled
         saveSettings()
     end
 end);
+
+LocalPlayer.OnTeleport:Connect(function(TeleportState)
+    if (TeleportState ~= Enum.TeleportState.Started or not FatesRun.Active) then
+        return
+    end
+
+    FatesRun.Active = false
+    Locked = false
+    if (SwitchedCamera) then
+        LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        SwitchedCamera = false
+    end
+    setCToLeftShiftEnabled(false)
+    if (FatesRun.RenderConnection) then
+        FatesRun.RenderConnection:Disconnect()
+        FatesRun.RenderConnection = nil
+    end
+    for _, PlayerDrawings in pairs(Drawings) do
+        RemovePlayerDrawings(PlayerDrawings)
+    end
+    RemoveDrawingObject(FOV)
+    RemoveDrawingObject(Snaplines)
+    MainUI.UI:Destroy()
+    FatesRun.Gui = nil
+end)
 
 local QueueOnTeleport = ExecutorEnv.queue_on_teleport
 if (type(QueueOnTeleport) ~= "function" and type(ExecutorEnv.syn) == "table") then
@@ -970,34 +1379,40 @@ if (type(QueueOnTeleport) ~= "function" and type(ExecutorEnv.fluxus) == "table")
     QueueOnTeleport = ExecutorEnv.fluxus.queue_on_teleport
 end
 
-if (type(QueueOnTeleport) == "function") then
-    local TeleportLoaderPath = "FatesTeleportLoader.lua"
+if (type(QueueOnTeleport) == "function"
+    and type(readfile) == "function"
+    and type(writefile) == "function") then
     local TeleportSourceUrl = "https://raw.githubusercontent.com/Cxltures/Fegri/refs/heads/main/Fates.lua"
     local RequeueSnippet = "loadstring(readfile(" .. HttpService:JSONEncode(TeleportLoaderPath) .. "))()"
-    local LoaderSource = "local e=getgenv();local q=e.queue_on_teleport or (type(e.syn)=='table' and e.syn.queue_on_teleport) or (type(e.fluxus)=='table' and e.fluxus.queue_on_teleport);if type(q)=='function' then q("
-        .. HttpService:JSONEncode(RequeueSnippet)
-        .. ") end;loadstring(game:HttpGet("
-        .. HttpService:JSONEncode(TeleportSourceUrl)
-        .. "))()"
+    local GuardedLoaderSource = "if not game:IsLoaded() then game.Loaded:Wait() end;"
+        .. "if game.GameId~=" .. tostring(game.GameId) .. " then return end;"
+        .. "local e=getgenv();local p=" .. HttpService:JSONEncode(TeleportLoaderPath) .. ";"
+        .. "local ok,s=pcall(readfile,p);if not ok then warn('[fates] Could not read teleport loader: '..tostring(s));return end;"
+        .. "local q=e.queue_on_teleport or (type(e.syn)=='table' and e.syn.queue_on_teleport) or (type(e.fluxus)=='table' and e.fluxus.queue_on_teleport);"
+        .. "if type(q)~='function' then return end;"
+        .. "e.queue_on_teleport=function() local saved,err=pcall(writefile,p,s);e.queue_on_teleport=q;"
+        .. "if not saved then warn('[fates] Could not restore guarded teleport loader: '..tostring(err));return end;"
+        .. "local queued,queueError=pcall(q," .. HttpService:JSONEncode(RequeueSnippet) .. ");"
+        .. "if not queued then warn('[fates] Could not queue teleport reload: '..tostring(queueError)) end end;"
+        .. "loadstring(game:HttpGet(" .. HttpService:JSONEncode(TeleportSourceUrl) .. "))()"
 
-    if (type(writefile) ~= "function" or type(readfile) ~= "function") then
-        warn("[fates] This executor needs readfile and writefile for repeated teleport reloads.")
-    else
-        local WriteOk, WriteError = pcall(writefile, TeleportLoaderPath, LoaderSource)
-        if (WriteOk) then
-            local QueueOk, QueueError = pcall(QueueOnTeleport, RequeueSnippet)
-            if (not QueueOk) then
-                warn("[fates] Could not queue script reload: " .. tostring(QueueError))
-            end
-        else
-            warn("[fates] Could not save the teleport loader: " .. tostring(WriteError))
+    local WriteOk, WriteError = pcall(writefile, TeleportLoaderPath, GuardedLoaderSource)
+    if (WriteOk) then
+        local QueueOk, QueueError = pcall(QueueOnTeleport, RequeueSnippet)
+        if (not QueueOk) then
+            warn("[fates] Could not queue teleport reload: " .. tostring(QueueError))
         end
+    else
+        warn("[fates] Could not save guarded teleport loader: " .. tostring(WriteError))
     end
-else
-    warn("[fates] This executor does not expose a queue-on-teleport API.")
+elseif (type(QueueOnTeleport) == "function") then
+    warn("[fates] Auto-reload needs executor readfile and writefile support.")
 end
 
 while task.wait(5) do
+    if (not FatesRun.Active) then
+        break
+    end
     Settings.WindowPosition = Window.GetPosition();
     saveSettings()
 end
