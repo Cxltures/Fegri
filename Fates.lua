@@ -2,6 +2,26 @@ if (not game:IsLoaded()) then
     game.Loaded:Wait();
 end
 
+local ExecutorEnv = getgenv()
+local ServerKey = tostring(game.PlaceId) .. ":" .. tostring(game.JobId)
+local PreviousRun = ExecutorEnv.FatesESPInstance
+if (type(PreviousRun) == "table") then
+    if (PreviousRun.ServerKey == ServerKey) then
+        return
+    end
+    if (typeof(PreviousRun.Gui) == "Instance" and PreviousRun.Gui.Parent) then
+        pcall(function()
+            PreviousRun.Gui:Destroy()
+        end)
+    end
+end
+
+local FatesRun = {
+    ServerKey = ServerKey,
+    Gui = nil,
+}
+ExecutorEnv.FatesESPInstance = FatesRun
+
 local UILibrary = loadstring(game:HttpGet("https://raw.githubusercontent.com/fatesc/fates-esp/main/ui.lua"))();
 
 local PlaceId = game.PlaceId
@@ -76,6 +96,7 @@ local DefaultSettings = {
         SilentAimRedirect = "Head",
         BlacklistedTeams = {}
     },
+    UIVisible = true,
     WindowPosition = UDim2.new(0.5, -200, 0.5, -139);
 
     Version = 1.2
@@ -155,6 +176,9 @@ local GetConfig = function()
             Decoded.Aimbot.AimbotTargetMethod = Decoded.Aimbot.AimbotTargetMethod or LegacyTargetMethod
             Decoded.Aimbot.SilentAimTargetMethod = Decoded.Aimbot.SilentAimTargetMethod or LegacyTargetMethod
         end
+        if (Decoded.UIVisible == nil) then
+            Decoded.UIVisible = DefaultSettings.UIVisible
+        end
         return Decoded;
     else
         local Encoded = HttpService:JSONEncode(EncodeConfig(DefaultSettings));
@@ -164,6 +188,15 @@ local GetConfig = function()
 end
 
 local Settings = GetConfig();
+Settings.UIVisible = Settings.UIVisible ~= false
+
+local function saveSettings()
+    local Encoded = HttpService:JSONEncode(EncodeConfig(Settings))
+    local Success, ErrorMessage = pcall(writefile, "fates-esp.json", Encoded)
+    if (not Success) then
+        warn("[fates] Could not save settings: " .. tostring(ErrorMessage))
+    end
+end
 
 local LocalPlayer = Players.LocalPlayer
 local Mouse = LocalPlayer:GetMouse();
@@ -684,6 +717,7 @@ for Index, Function in pairs(HookedFunctions) do
 end
 
 local MainUI = UILibrary.new(Color3.fromRGB(255, 79, 87));
+FatesRun.Gui = MainUI.UI
 local Window = MainUI:LoadWindow('<font color="#ff4f57">fates</font> esp', UDim2.fromOffset(400, 279));
 local ESP = Window.NewPage("esp");
 local AimbotPage = Window.NewPage("aimbot");
@@ -820,7 +854,7 @@ AimbotUI.ColorPicker("Fov Color", AimbotSettings.FovColor, function(Callback)
     FOV.Color = Callback
     Snaplines.Color = Callback
 end);
-AimbotUI.Slider("Fov Size", {Min = 70, Max = 500, Default = AimbotSettings.FovSize, Step = 10}, function(Callback)
+AimbotUI.Slider("Fov Size", {Min = 1, Max = 500, Default = AimbotSettings.FovSize, Step = 1}, function(Callback)
     AimbotSettings.FovSize = Callback
     FOV.Radius = Callback
 end);
@@ -829,6 +863,7 @@ AimbotUI.Toggle("Enable Snaplines", AimbotSettings.Snaplines, function(Callback)
 end);
 Window.SetPosition(Settings.WindowPosition);
 
+MainUI.UI.Enabled = Settings.UIVisible
 if (gethui) then
     MainUI.UI.Parent = gethui();
 else
@@ -842,10 +877,11 @@ end
 UserInputService.InputBegan:Connect(function(Input, GameProcessed)
     if (not GameProcessed and Input.KeyCode == Enum.KeyCode.LeftBracket) then
         MainUI.UI.Enabled = not MainUI.UI.Enabled
+        Settings.UIVisible = MainUI.UI.Enabled
+        saveSettings()
     end
 end);
 
-local ExecutorEnv = getgenv()
 local QueueOnTeleport = ExecutorEnv.queue_on_teleport
 if (type(QueueOnTeleport) ~= "function" and type(ExecutorEnv.syn) == "table") then
     QueueOnTeleport = ExecutorEnv.syn.queue_on_teleport
@@ -883,6 +919,5 @@ end
 
 while task.wait(5) do
     Settings.WindowPosition = Window.GetPosition();
-    local Encoded = HttpService:JSONEncode(EncodeConfig(Settings));
-    writefile("fates-esp.json", Encoded);
+    saveSettings()
 end
