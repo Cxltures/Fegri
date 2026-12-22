@@ -845,6 +845,42 @@ UserInputService.InputBegan:Connect(function(Input, GameProcessed)
     end
 end);
 
+local ExecutorEnv = getgenv()
+local QueueOnTeleport = ExecutorEnv.queue_on_teleport
+if (type(QueueOnTeleport) ~= "function" and type(ExecutorEnv.syn) == "table") then
+    QueueOnTeleport = ExecutorEnv.syn.queue_on_teleport
+end
+if (type(QueueOnTeleport) ~= "function" and type(ExecutorEnv.fluxus) == "table") then
+    QueueOnTeleport = ExecutorEnv.fluxus.queue_on_teleport
+end
+
+if (type(QueueOnTeleport) == "function") then
+    local TeleportLoaderPath = "FatesTeleportLoader.lua"
+    local TeleportSourceUrl = "https://raw.githubusercontent.com/Cxltures/Fegri/refs/heads/main/Fates.lua"
+    local RequeueSnippet = "loadstring(readfile(" .. HttpService:JSONEncode(TeleportLoaderPath) .. "))()"
+    local LoaderSource = "local e=getgenv();local q=e.queue_on_teleport or (type(e.syn)=='table' and e.syn.queue_on_teleport) or (type(e.fluxus)=='table' and e.fluxus.queue_on_teleport);if type(q)=='function' then q("
+        .. HttpService:JSONEncode(RequeueSnippet)
+        .. ") end;loadstring(game:HttpGet("
+        .. HttpService:JSONEncode(TeleportSourceUrl)
+        .. "))()"
+
+    if (type(writefile) ~= "function" or type(readfile) ~= "function") then
+        warn("[fates] This executor needs readfile and writefile for repeated teleport reloads.")
+    else
+        local WriteOk, WriteError = pcall(writefile, TeleportLoaderPath, LoaderSource)
+        if (WriteOk) then
+            local QueueOk, QueueError = pcall(QueueOnTeleport, RequeueSnippet)
+            if (not QueueOk) then
+                warn("[fates] Could not queue script reload: " .. tostring(QueueError))
+            end
+        else
+            warn("[fates] Could not save the teleport loader: " .. tostring(WriteError))
+        end
+    end
+else
+    warn("[fates] This executor does not expose a queue-on-teleport API.")
+end
+
 while task.wait(5) do
     Settings.WindowPosition = Window.GetPosition();
     local Encoded = HttpService:JSONEncode(EncodeConfig(Settings));
