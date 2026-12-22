@@ -41,7 +41,6 @@ local Inset = game:GetService("GuiService"):GetGuiInset().Y
 
 local FindFirstChild = game.FindFirstChild
 local FindFirstChildWhichIsA = game.FindFirstChildWhichIsA
-local IsA = game.IsA
 local Vector2new = Vector2.new
 local Vector3new = Vector3.new
 local CFramenew = CFrame.new
@@ -62,6 +61,7 @@ local DefaultSettings = {
         DisplayNamesEnabled = false,
         DistanceEnabled = true,
         HealthEnabled = true,
+        HealthBarEnabled = false,
         TracersEnabled = false,
         BoxEsp = false,
         TeamColors = true,
@@ -92,6 +92,7 @@ local DefaultSettings = {
         FovTransparency = 1,
         FovSize = 150,
         FovColor = Color3new(1, 1, 1),
+        RainbowFov = false,
         Aimlock = "Head",
         SilentAimRedirect = "Head",
         BlacklistedTeams = {}
@@ -175,6 +176,12 @@ local GetConfig = function()
             local LegacyTargetMethod = Decoded.Aimbot.ClosestCharacter and "Closest Player" or "Closest Cursor"
             Decoded.Aimbot.AimbotTargetMethod = Decoded.Aimbot.AimbotTargetMethod or LegacyTargetMethod
             Decoded.Aimbot.SilentAimTargetMethod = Decoded.Aimbot.SilentAimTargetMethod or LegacyTargetMethod
+            if (Decoded.Aimbot.RainbowFov == nil) then
+                Decoded.Aimbot.RainbowFov = DefaultSettings.Aimbot.RainbowFov
+            end
+        end
+        if (type(Decoded.Esp) == "table" and Decoded.Esp.HealthBarEnabled == nil) then
+            Decoded.Esp.HealthBarEnabled = DefaultSettings.Esp.HealthBarEnabled
         end
         if (Decoded.UIVisible == nil) then
             Decoded.UIVisible = DefaultSettings.UIVisible
@@ -283,6 +290,8 @@ local HandlePlayer = function(Player)
             PlayerDrawings.Text.Visible = false
             PlayerDrawings.Box.Visible = false
             PlayerDrawings.Tracer.Visible = false
+            PlayerDrawings.HealthBarBackground.Visible = false
+            PlayerDrawings.HealthBar.Visible = false
         end
     end);
 
@@ -302,13 +311,28 @@ local HandlePlayer = function(Player)
     Tracer.Thickness = EspSettings.TracerThickness
     Tracer.Transparency = EspSettings.TracerTrancparency
 
+    local HealthBarBackground = Drawing.new("Line")
+    HealthBarBackground.Color = Color3new(0.08, 0.08, 0.08)
+    HealthBarBackground.Thickness = 5
+    HealthBarBackground.Transparency = 0.9
+
+    local HealthBar = Drawing.new("Line")
+    HealthBar.Thickness = 3
+    HealthBar.Transparency = 1
+
     local Box = Drawing.new("Quad");
     Box.Thickness = EspSettings.Thickness
     Box.Transparency = EspSettings.Transparency
     Box.Filled = false
     Box.Color = EspSettings.Color
 
-    Drawings[Player] = { Text = Text, Tracer = Tracer, Box = Box }
+    Drawings[Player] = {
+        Text = Text,
+        Tracer = Tracer,
+        Box = Box,
+        HealthBarBackground = HealthBarBackground,
+        HealthBar = HealthBar,
+    }
 end
 
 for Index, Player in pairs(Players:GetPlayers()) do
@@ -382,6 +406,67 @@ local GetAimPart = function(Character: Model, PartName: string): BasePart?
     return nil
 end
 
+local GetScreenBounds = function(Character: Model)
+    local MinX, MinY = math.huge, math.huge
+    local MaxX, MaxY = -math.huge, -math.huge
+    local HasFrontCorner = false
+
+    for _, Part in ipairs(Character:GetChildren()) do
+        if (Part:IsA("BasePart")) then
+            for X = -1, 1, 2 do
+                for Y = -1, 1, 2 do
+                    for Z = -1, 1, 2 do
+                        local Corner = Part.CFrame:PointToWorldSpace(Vector3new(
+                            Part.Size.X * X / 2,
+                            Part.Size.Y * Y / 2,
+                            Part.Size.Z * Z / 2
+                        ))
+                        local Projected = WorldToViewportPoint(CurrentCamera, Corner)
+                        if (Projected.Z > 0) then
+                            HasFrontCorner = true
+                            MinX = math.min(MinX, Projected.X)
+                            MinY = math.min(MinY, Projected.Y)
+                            MaxX = math.max(MaxX, Projected.X)
+                            MaxY = math.max(MaxY, Projected.Y)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if (not HasFrontCorner) then
+        return nil
+    end
+
+    local Viewport = CurrentCamera.ViewportSize
+    MinX = math.clamp(MinX, 0, Viewport.X)
+    MinY = math.clamp(MinY, 0, Viewport.Y)
+    MaxX = math.clamp(MaxX, 0, Viewport.X)
+    MaxY = math.clamp(MaxY, 0, Viewport.Y)
+
+    local Width = MaxX - MinX
+    local Height = MaxY - MinY
+    if (Width < 2 or Height < 2) then
+        return nil
+    end
+
+    local MaxWidth = Viewport.X * 0.85
+    local MaxHeight = Viewport.Y * 0.85
+    if (Width > MaxWidth) then
+        local CenterX = (MinX + MaxX) / 2
+        MinX = math.max(0, CenterX - MaxWidth / 2)
+        MaxX = math.min(Viewport.X, CenterX + MaxWidth / 2)
+    end
+    if (Height > MaxHeight) then
+        local CenterY = (MinY + MaxY) / 2
+        MinY = math.max(0, CenterY - MaxHeight / 2)
+        MaxY = math.min(Viewport.Y, CenterY + MaxHeight / 2)
+    end
+
+    return MinX, MinY, MaxX, MaxY
+end
+
 local GetClosestPlayerAndRender = function()
     MouseVector = Vector2new(Mouse.X, Mouse.Y + Inset);
     local ClosestAimbot = create(3);
@@ -409,6 +494,8 @@ local GetClosestPlayerAndRender = function()
                 PlayerDrawings.Text.Visible = false
                 PlayerDrawings.Box.Visible = false
                 PlayerDrawings.Tracer.Visible = false
+                PlayerDrawings.HealthBarBackground.Visible = false
+                PlayerDrawings.HealthBar.Visible = false
                 continue;
             end
             local RedirectPos = Redirect.Position
@@ -454,7 +541,7 @@ local GetClosestPlayerAndRender = function()
             if (InRenderDistance and Visible and not Tfind(EspSettings.BlacklistedTeams, PlayerTeam)) then
                 local CharacterHumanoid = FindFirstChildWhichIsA(Character, "Humanoid") or { Health = 0, MaxHealth = 0 };
                 PlayerDrawings.Text.Text = format("%s\n%s%s",
-                        EspSettings.NamesEnabled and Player.Name or "",
+                        EspSettings.NamesEnabled and (EspSettings.DisplayNamesEnabled and Player.DisplayName or Player.Name) or "",
                         EspSettings.DistanceEnabled and format("[%d]",
                             floor(Vector3Magnitude)
                         ) or "",
@@ -474,63 +561,30 @@ local GetClosestPlayerAndRender = function()
                     end
                 end
 
-                if (EspSettings.BoxEsp) then
-                    local Parts = {}
-                    for Index, Part in pairs(Character:GetChildren()) do
-                        if (IsA(Part, "BasePart")) then
-                            local ViewportPos = WorldToViewportPoint(CurrentCamera, Part.Position);
-                            Parts[Part] = Vector2new(ViewportPos.X, ViewportPos.Y);
-                        end
-                    end
+                local BoundsLeft, BoundsTop, BoundsRight, BoundsBottom
+                if (EspSettings.BoxEsp or EspSettings.HealthBarEnabled) then
+                    BoundsLeft, BoundsTop, BoundsRight, BoundsBottom = GetScreenBounds(Character)
+                end
 
-                    local Top, Bottom, Left, Right
-                    local Distance = math.huge
-                    local ClosestPart = nil
-                    for i2, Pos in next, Parts do
-                        local Mag = (Pos - Vector2new(Tuple.X, 0)).Magnitude;
-                        if (Mag <= Distance) then
-                            ClosestPart = Pos
-                            Distance = Mag
-                        end
-                    end
-                    Top = ClosestPart
-                    ClosestPart = nil
-                    Distance = math.huge
-                    for i2, Pos in next, Parts do
-                        local Mag = (Pos - Vector2new(Tuple.X, CurrentCamera.ViewportSize.Y)).Magnitude;
-                        if (Mag <= Distance) then
-                            ClosestPart = Pos
-                            Distance = Mag
-                        end
-                    end
-                    Bottom = ClosestPart
-                    ClosestPart = nil
-                    Distance = math.huge
-                    for i2, Pos in next, Parts do
-                        local Mag = (Pos - Vector2new(0, Tuple.Y)).Magnitude;
-                        if (Mag <= Distance) then
-                            ClosestPart = Pos
-                            Distance = Mag
-                        end
-                    end
-                    Left = ClosestPart
-                    ClosestPart = nil
-                    Distance = math.huge
-                    for i2, Pos in next, Parts do
-                        local Mag = (Pos - Vector2new(CurrentCamera.ViewportSize.X, Tuple.Y)).Magnitude;
-                        if (Mag <= Distance) then
-                            ClosestPart = Pos
-                            Distance = Mag
-                        end
-                    end
-                    Right = ClosestPart
-                    ClosestPart = nil
-                    Distance = math.huge
+                if (EspSettings.BoxEsp and BoundsLeft) then
+                    PlayerDrawings.Box.PointA = Vector2new(BoundsRight, BoundsTop)
+                    PlayerDrawings.Box.PointB = Vector2new(BoundsLeft, BoundsTop)
+                    PlayerDrawings.Box.PointC = Vector2new(BoundsLeft, BoundsBottom)
+                    PlayerDrawings.Box.PointD = Vector2new(BoundsRight, BoundsBottom)
+                end
 
-                    PlayerDrawings.Box.PointA = Vector2new(Right.X, Top.Y);
-                    PlayerDrawings.Box.PointB = Vector2new(Left.X, Top.Y);
-                    PlayerDrawings.Box.PointC = Vector2new(Left.X, Bottom.Y);
-                    PlayerDrawings.Box.PointD = Vector2new(Right.X, Bottom.Y);
+                if (EspSettings.HealthBarEnabled and BoundsLeft) then
+                    local HealthRatio = CharacterHumanoid.MaxHealth > 0
+                        and math.clamp(CharacterHumanoid.Health / CharacterHumanoid.MaxHealth, 0, 1) or 0
+                    local BarX = BoundsLeft - 5
+                    PlayerDrawings.HealthBarBackground.From = Vector2new(BarX, BoundsBottom)
+                    PlayerDrawings.HealthBarBackground.To = Vector2new(BarX, BoundsTop)
+                    PlayerDrawings.HealthBar.From = Vector2new(BarX, BoundsBottom)
+                    PlayerDrawings.HealthBar.To = Vector2new(
+                        BarX,
+                        BoundsBottom - (BoundsBottom - BoundsTop) * HealthRatio
+                    )
+                    PlayerDrawings.HealthBar.Color = Color3.fromHSV(HealthRatio * 0.33, 1, 1)
                 end
 
                 if (EspSettings.TeamColors) then
@@ -547,17 +601,23 @@ local GetClosestPlayerAndRender = function()
                 end
 
                 PlayerDrawings.Text.Visible = true
-                PlayerDrawings.Box.Visible = EspSettings.BoxEsp
+                PlayerDrawings.Box.Visible = EspSettings.BoxEsp and BoundsLeft ~= nil
                 PlayerDrawings.Tracer.Visible = EspSettings.TracersEnabled
+                PlayerDrawings.HealthBarBackground.Visible = EspSettings.HealthBarEnabled and BoundsLeft ~= nil
+                PlayerDrawings.HealthBar.Visible = EspSettings.HealthBarEnabled and BoundsLeft ~= nil
             else
                 PlayerDrawings.Text.Visible = false
                 PlayerDrawings.Box.Visible = false
                 PlayerDrawings.Tracer.Visible = false
+                PlayerDrawings.HealthBarBackground.Visible = false
+                PlayerDrawings.HealthBar.Visible = false
             end
         else
             PlayerDrawings.Text.Visible = false
             PlayerDrawings.Box.Visible = false
             PlayerDrawings.Tracer.Visible = false
+            PlayerDrawings.HealthBarBackground.Visible = false
+            PlayerDrawings.HealthBar.Visible = false
         end
     end
 
@@ -594,6 +654,12 @@ end
 
 RunService.RenderStepped:Connect(function()
     ClosestCharacter, Vector, Aimlock, SilentAimCharacter, SilentAimPlayer = GetClosestPlayerAndRender();
+    if (AimbotSettings.RainbowFov) then
+        local Hue = (os.clock() * 0.15) % 1
+        local RainbowColor = Color3.fromHSV(Hue, 1, 1)
+        FOV.Color = RainbowColor
+        Snaplines.Color = RainbowColor
+    end
     if (Locked and AimbotSettings.Enabled and ClosestCharacter and Vector and Aimlock) then
         if (AimbotSettings.FirstPerson) then
             if (getgenv().syn) then
@@ -729,8 +795,14 @@ local AimbotUI = AimbotPage.NewSection("Aimbot");
 EspSettingsUI.Toggle("Show Names", EspSettings.NamesEnabled, function(Callback)
     EspSettings.NamesEnabled = Callback
 end);
+EspSettingsUI.Toggle("Display Names", EspSettings.DisplayNamesEnabled, function(Callback)
+    EspSettings.DisplayNamesEnabled = Callback
+end);
 EspSettingsUI.Toggle("Show Health", EspSettings.HealthEnabled, function(Callback)
     EspSettings.HealthEnabled = Callback
+end);
+EspSettingsUI.Toggle("Health Bar", EspSettings.HealthBarEnabled, function(Callback)
+    EspSettings.HealthBarEnabled = Callback
 end);
 EspSettingsUI.Toggle("Show Distance", EspSettings.DistanceEnabled, function(Callback)
     EspSettings.DistanceEnabled = Callback
@@ -851,8 +923,16 @@ AimbotUI.Toggle("Show Fov", AimbotSettings.ShowFov, function(Callback)
 end);
 AimbotUI.ColorPicker("Fov Color", AimbotSettings.FovColor, function(Callback)
     AimbotSettings.FovColor = Callback
+    AimbotSettings.RainbowFov = false
     FOV.Color = Callback
     Snaplines.Color = Callback
+end);
+AimbotUI.Toggle("Rainbow FOV", AimbotSettings.RainbowFov, function(Callback)
+    AimbotSettings.RainbowFov = Callback
+    if (not Callback) then
+        FOV.Color = AimbotSettings.FovColor
+        Snaplines.Color = AimbotSettings.FovColor
+    end
 end);
 AimbotUI.Slider("Fov Size", {Min = 1, Max = 500, Default = AimbotSettings.FovSize, Step = 1}, function(Callback)
     AimbotSettings.FovSize = Callback
