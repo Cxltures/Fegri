@@ -4,6 +4,16 @@ end
 
 local ExecutorEnv = getgenv()
 local TeleportLoaderPath = "FatesTeleportLoader.lua"
+local function disableTeleportLoader()
+    if (type(writefile) == "function") then
+        writefile(TeleportLoaderPath, "return")
+    elseif (type(delfile) == "function") then
+        delfile(TeleportLoaderPath)
+    else
+        error("Executor has neither writefile nor delfile.")
+    end
+end
+
 local ServerKey = tostring(game.PlaceId) .. ":" .. tostring(game.JobId)
 local PreviousRun = ExecutorEnv.FatesESPInstance
 if (type(PreviousRun) == "table") then
@@ -13,13 +23,7 @@ if (type(PreviousRun) == "table") then
 end
 
 local LoaderDisabled, LoaderDisableError = pcall(function()
-    if (type(writefile) == "function") then
-        writefile(TeleportLoaderPath, "return")
-    elseif (type(delfile) == "function") then
-        delfile(TeleportLoaderPath)
-    else
-        error("Executor has neither writefile nor delfile.")
-    end
+    disableTeleportLoader()
 end)
 if (not LoaderDisabled) then
     warn("[fates] Could not disable the old teleport loader: " .. tostring(LoaderDisableError))
@@ -103,6 +107,9 @@ local DefaultSettings = {
     },
     Aimbot = {
         Enabled = false,
+        TriggerBotEnabled = false,
+        TriggerBotMethod = "On Target",
+        TriggerBotTarget = "Enemies",
         SilentAim = false,
         Wallbang = false,
         ShowFov = false,
@@ -123,7 +130,7 @@ local DefaultSettings = {
         BlacklistedTeams = {}
     },
     UIVisible = true,
-    CToLeftShiftEnabled = false,
+    LeftShiftToCEnabled = false,
     WindowPosition = UDim2.new(0.5, -200, 0.5, -139);
 
     Version = 1.2
@@ -209,6 +216,16 @@ local GetConfig = function()
                 Decoded.Aimbot.SilentAimRedirect = ClosestBodyPartOption
             end
             Decoded.Aimbot.SnaplineTeamColorEnabled = Decoded.Aimbot.SnaplineTeamColorEnabled == true
+            Decoded.Aimbot.TriggerBotEnabled = Decoded.Aimbot.TriggerBotEnabled == true
+            if (Decoded.Aimbot.TriggerBotMethod ~= "Within FOV"
+                and Decoded.Aimbot.TriggerBotMethod ~= "On Target") then
+                Decoded.Aimbot.TriggerBotMethod = DefaultSettings.Aimbot.TriggerBotMethod
+            end
+            if (Decoded.Aimbot.TriggerBotTarget ~= "Allies"
+                and Decoded.Aimbot.TriggerBotTarget ~= "Enemies"
+                and Decoded.Aimbot.TriggerBotTarget ~= "All") then
+                Decoded.Aimbot.TriggerBotTarget = DefaultSettings.Aimbot.TriggerBotTarget
+            end
             Decoded.Aimbot.RainbowFov = nil
         end
         if (type(Decoded.Esp) == "table" and Decoded.Esp.HealthBarEnabled == nil) then
@@ -221,8 +238,12 @@ local GetConfig = function()
         if (Decoded.UIVisible == nil) then
             Decoded.UIVisible = DefaultSettings.UIVisible
         end
-        Decoded.CToLeftShiftEnabled = Decoded.CToLeftShiftEnabled == true
-        Decoded.LeftShiftToCEnabled = nil
+        if (Decoded.LeftShiftToCEnabled == nil) then
+            Decoded.LeftShiftToCEnabled = Decoded.CToLeftShiftEnabled == true
+        else
+            Decoded.LeftShiftToCEnabled = Decoded.LeftShiftToCEnabled == true
+        end
+        Decoded.CToLeftShiftEnabled = nil
         return Decoded;
     else
         local Encoded = HttpService:JSONEncode(EncodeConfig(DefaultSettings));
@@ -242,10 +263,10 @@ local function saveSettings()
     end
 end
 
-local CToLeftShiftActionName = "FatesCToLeftShift"
-local CToLeftShiftActive = false
-local LeftShiftDown = false
-local RemappedCDown = false
+local LeftShiftToCActionName = "FatesLeftShiftToC"
+local LeftShiftToCActive = false
+local CDown = false
+local RemappedLeftShiftDown = false
 local Keypress = ExecutorEnv.keypress
 local Keyrelease = ExecutorEnv.keyrelease
 local VirtualInputManager
@@ -253,86 +274,86 @@ pcall(function()
     VirtualInputManager = game:GetService("VirtualInputManager")
 end)
 
-local function sendLeftShift(IsPressed)
-    if (LeftShiftDown == IsPressed) then
+local function sendC(IsPressed)
+    if (CDown == IsPressed) then
         return true
     end
 
     local Success, ErrorMessage
     if (type(Keypress) == "function" and type(Keyrelease) == "function") then
-        Success, ErrorMessage = pcall(IsPressed and Keypress or Keyrelease, 0xA0)
+        Success, ErrorMessage = pcall(IsPressed and Keypress or Keyrelease, 0x43)
     else
         Success, ErrorMessage = pcall(function()
             if (not VirtualInputManager) then
                 error("This executor does not expose a supported key input API.")
             end
-            VirtualInputManager:SendKeyEvent(IsPressed, Enum.KeyCode.LeftShift, false, game)
+            VirtualInputManager:SendKeyEvent(IsPressed, Enum.KeyCode.C, false, game)
         end)
     end
 
     if (not Success) then
-        warn("[fates] Could not send Left Shift input: " .. tostring(ErrorMessage))
+        warn("[fates] Could not send C input: " .. tostring(ErrorMessage))
         return false
     end
-    LeftShiftDown = IsPressed
+    CDown = IsPressed
     return true
 end
 
-local function setCToLeftShiftEnabled(Enabled)
-    if (Enabled == CToLeftShiftActive) then
+local function setLeftShiftToCEnabled(Enabled)
+    if (Enabled == LeftShiftToCActive) then
         return true
     end
 
     if (Enabled) then
         local Bound, ErrorMessage = pcall(function()
             ContextActionService:BindActionAtPriority(
-                CToLeftShiftActionName,
+                LeftShiftToCActionName,
                 function(_, InputState)
                     if (InputState == Enum.UserInputState.Begin) then
-                        if (not sendLeftShift(true)) then
+                        if (not sendC(true)) then
                             return Enum.ContextActionResult.Pass
                         end
-                        RemappedCDown = true
+                        RemappedLeftShiftDown = true
                         return Enum.ContextActionResult.Sink
-                    elseif (RemappedCDown) then
-                        local Released = sendLeftShift(false)
-                        RemappedCDown = false
+                    elseif (RemappedLeftShiftDown) then
+                        local Released = sendC(false)
+                        RemappedLeftShiftDown = false
                         return Released and Enum.ContextActionResult.Sink or Enum.ContextActionResult.Pass
                     end
                     return Enum.ContextActionResult.Pass
                 end,
                 false,
                 Enum.ContextActionPriority.High.Value + 1,
-                Enum.KeyCode.C
+                Enum.KeyCode.LeftShift
             )
         end)
         if (not Bound) then
-            warn("[fates] Could not bind C to Left Shift: " .. tostring(ErrorMessage))
+            warn("[fates] Could not bind Left Shift to C: " .. tostring(ErrorMessage))
             return false
         end
-        CToLeftShiftActive = true
+        LeftShiftToCActive = true
     else
-        CToLeftShiftActive = false
-        RemappedCDown = false
-        ContextActionService:UnbindAction(CToLeftShiftActionName)
-        if (LeftShiftDown) then
-            if (not sendLeftShift(false)) then
-                warn("[fates] Left Shift may remain held until the executor releases simulated keys.")
+        LeftShiftToCActive = false
+        RemappedLeftShiftDown = false
+        ContextActionService:UnbindAction(LeftShiftToCActionName)
+        if (CDown) then
+            if (not sendC(false)) then
+                warn("[fates] C may remain held until the executor releases simulated keys.")
             end
         end
     end
     return true
 end
 
-if (Settings.CToLeftShiftEnabled and not setCToLeftShiftEnabled(true)) then
-    Settings.CToLeftShiftEnabled = false
+if (Settings.LeftShiftToCEnabled and not setLeftShiftToCEnabled(true)) then
+    Settings.LeftShiftToCEnabled = false
     saveSettings()
 end
 
 UserInputService.WindowFocusReleased:Connect(function()
-    RemappedCDown = false
-    if (LeftShiftDown) then
-        sendLeftShift(false)
+    RemappedLeftShiftDown = false
+    if (CDown) then
+        sendC(false)
     end
 end)
 
@@ -1004,6 +1025,142 @@ local GetSilentAimPart = function(): BasePart?
     return SilentAimTargetPart
 end
 
+local TriggerBotNextShot = 0
+local TriggerBotClick = ExecutorEnv.mouse1click or mouse1click
+local TriggerBotPress = ExecutorEnv.mouse1press or mouse1press
+local TriggerBotRelease = ExecutorEnv.mouse1release or mouse1release
+local TriggerBotInputWarningShown = false
+local function SendTriggerBotClick()
+    local Errors = {}
+    if (type(TriggerBotClick) == "function") then
+        local Success, ErrorMessage = pcall(TriggerBotClick)
+        if (Success) then
+            return true
+        end
+        table.insert(Errors, tostring(ErrorMessage))
+    end
+
+    if (type(TriggerBotPress) == "function" and type(TriggerBotRelease) == "function") then
+        local Pressed, PressError = pcall(TriggerBotPress)
+        local Released, ReleaseError = pcall(TriggerBotRelease)
+        if (Pressed and Released) then
+            return true
+        end
+        if (not Pressed) then
+            table.insert(Errors, tostring(PressError))
+        end
+        if (not Released) then
+            table.insert(Errors, tostring(ReleaseError))
+        end
+    end
+
+    if (VirtualInputManager) then
+        local Success, ErrorMessage = pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(Mouse.X, Mouse.Y, 0, true, game, 0)
+            VirtualInputManager:SendMouseButtonEvent(Mouse.X, Mouse.Y, 0, false, game, 0)
+        end)
+        if (Success) then
+            return true
+        end
+        table.insert(Errors, tostring(ErrorMessage))
+    end
+
+    if (#Errors == 0) then
+        return false, "This executor does not expose a supported mouse input API."
+    end
+    return false, table.concat(Errors, "; ")
+end
+
+local function IsValidTriggerBotTarget(Player, Character)
+    if (Player == LocalPlayer or Player.Character ~= Character) then
+        return false
+    end
+
+    local IsAlly = LocalPlayer.Team ~= nil and Player.Team == LocalPlayer.Team
+    if ((AimbotSettings.TriggerBotTarget == "Allies" and not IsAlly)
+        or (AimbotSettings.TriggerBotTarget == "Enemies" and IsAlly)) then
+        return false
+    end
+
+    local CharacterHumanoid = FindFirstChildWhichIsA(Character, "Humanoid")
+    return CharacterHumanoid ~= nil
+        and CharacterHumanoid.Health > 0
+        and CharacterHumanoid:GetState() ~= Enum.HumanoidStateType.Dead
+end
+
+local function GetTriggerBotTarget()
+    if (AimbotSettings.TriggerBotMethod == "On Target") then
+        local TargetPart = Mouse.Target
+        if (TargetPart) then
+            for Player, Character in pairs(Characters) do
+                if (TargetPart:IsDescendantOf(Character)
+                    and IsValidTriggerBotTarget(Player, Character)) then
+                    return Player, Character, TargetPart
+                end
+            end
+        end
+        return nil
+    end
+
+    local ClosestPlayer, ClosestTargetCharacter, ClosestPart
+    local ClosestDistance = FOV.Radius
+    for Player, Character in pairs(Characters) do
+        if (not IsValidTriggerBotTarget(Player, Character)) then
+            continue
+        end
+
+        local TargetPart = GetAimPart(Character, "Head")
+        if (not TargetPart) then
+            continue
+        end
+        local Projection, InView = WorldToViewportPoint(CurrentCamera, TargetPart.Position)
+        if (not InView or not IsFiniteProjection(Projection)) then
+            continue
+        end
+
+        local ScreenPosition = Vector2new(Projection.X, Projection.Y)
+        local DistanceFromCursor = (MouseVector - ScreenPosition).Magnitude
+        if (DistanceFromCursor < ClosestDistance) then
+            local ObscuringParts = GetPartsObscuringTarget(
+                CurrentCamera,
+                {TargetPart.Position},
+                {LocalPlayer.Character, Character}
+            )
+            if (#ObscuringParts == 0) then
+                ClosestDistance = DistanceFromCursor
+                ClosestPlayer = Player
+                ClosestTargetCharacter = Character
+                ClosestPart = TargetPart
+            end
+        end
+    end
+    return ClosestPlayer, ClosestTargetCharacter, ClosestPart
+end
+
+local function UpdateTriggerBot()
+    if (not AimbotSettings.TriggerBotEnabled) then
+        return
+    end
+
+    local TargetPlayer, TargetCharacter, TargetPart = GetTriggerBotTarget()
+    if (not TargetPlayer or not TargetCharacter or not TargetPart) then
+        return
+    end
+
+    local CurrentTime = os.clock()
+    if (CurrentTime < TriggerBotNextShot) then
+        return
+    end
+    TriggerBotNextShot = CurrentTime + 0.1
+
+    local Success, ErrorMessage = SendTriggerBotClick()
+
+    if (not Success and not TriggerBotInputWarningShown) then
+        TriggerBotInputWarningShown = true
+        warn("[fates] Trigger bot could not send mouse input: " .. tostring(ErrorMessage))
+    end
+end
+
 local RenderConnection = RunService.RenderStepped:Connect(function()
     if (not FatesRun.Active) then
         return
@@ -1020,6 +1177,7 @@ local RenderConnection = RunService.RenderStepped:Connect(function()
             mousemoveabs(Vector.X, Vector.Y);
         end
     end
+    UpdateTriggerBot()
 end);
 FatesRun.RenderConnection = RenderConnection
 
@@ -1153,7 +1311,7 @@ local EspSettingsUI = ESP.NewSection("Esp");
 local TracerSettingsUI = ESP.NewSection("Tracers");
 local SilentAim = AimbotPage.NewSection("Silent Aim");
 local AimbotUI = AimbotPage.NewSection("Aimbot");
-local ControlsUI = AimbotPage.NewSection("Controls");
+local TriggerBotUI = AimbotPage.NewSection("Trigger Bot");
 
 EspSettingsUI.Toggle("Show Names", EspSettings.NamesEnabled, function(Callback)
     EspSettings.NamesEnabled = Callback
@@ -1269,6 +1427,11 @@ AimbotUI.Toggle("Aimbot (M2)", AimbotSettings.Enabled, function(Callback)
         AimbotSettings.FirstPerson = true
     end
 end);
+AimbotUI.Toggle("Left Shift Acts As C (Slide)", Settings.LeftShiftToCEnabled, function(Callback)
+    local Enabled = setLeftShiftToCEnabled(Callback)
+    Settings.LeftShiftToCEnabled = Enabled and Callback or false
+    saveSettings()
+end);
 AimbotUI.Dropdown("Target Part", AimPartOptions, function(Callback)
     AimbotSettings.Aimlock = Callback
 end);
@@ -1320,10 +1483,15 @@ end);
 AimbotUI.Toggle("Team Color When Shootable", AimbotSettings.SnaplineTeamColorEnabled, function(Callback)
     AimbotSettings.SnaplineTeamColorEnabled = Callback
 end);
-ControlsUI.Toggle("Remap physical C to Left Shift", Settings.CToLeftShiftEnabled, function(Callback)
-    local Enabled = setCToLeftShiftEnabled(Callback)
-    Settings.CToLeftShiftEnabled = Enabled and Callback or false
-    saveSettings()
+TriggerBotUI.Toggle("Enable Trigger Bot", AimbotSettings.TriggerBotEnabled, function(Callback)
+    AimbotSettings.TriggerBotEnabled = Callback
+    TriggerBotNextShot = 0
+end);
+TriggerBotUI.Dropdown("Method", {"Within FOV", "On Target"}, function(Callback)
+    AimbotSettings.TriggerBotMethod = Callback
+end);
+TriggerBotUI.Dropdown("Target", {"Allies", "Enemies", "All"}, function(Callback)
+    AimbotSettings.TriggerBotTarget = Callback
 end);
 Window.SetPosition(Settings.WindowPosition);
 
@@ -1346,9 +1514,17 @@ UserInputService.InputBegan:Connect(function(Input, GameProcessed)
     end
 end);
 
-LocalPlayer.OnTeleport:Connect(function(TeleportState)
+LocalPlayer.OnTeleport:Connect(function(TeleportState, DestinationPlaceId)
     if (TeleportState ~= Enum.TeleportState.Started or not FatesRun.Active) then
         return
+    end
+
+    if (DestinationPlaceId == 0) then
+        local Disabled, DisableError = pcall(disableTeleportLoader)
+        if (not Disabled) then
+            warn("[fates] Could not disable teleport reload when leaving to the Roblox home page: "
+                .. tostring(DisableError))
+        end
     end
 
     FatesRun.Active = false
@@ -1357,7 +1533,7 @@ LocalPlayer.OnTeleport:Connect(function(TeleportState)
         LocalPlayer.CameraMode = Enum.CameraMode.Classic
         SwitchedCamera = false
     end
-    setCToLeftShiftEnabled(false)
+    setLeftShiftToCEnabled(false)
     if (FatesRun.RenderConnection) then
         FatesRun.RenderConnection:Disconnect()
         FatesRun.RenderConnection = nil
