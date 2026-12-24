@@ -99,7 +99,6 @@ local Vector3new = Vector3.new
 local CFramenew = CFrame.new
 local Color3new = Color3.new
 
-local Tfind = table.find
 local create = table.create
 local format = string.format
 local floor = math.floor
@@ -124,13 +123,50 @@ local SilentAimTargetMethodOptions = {
 }
 local AimbotMethodOptions = {
     "Camera",
+    "Camera Instant",
+    "Camera Direct",
+    "Camera Smooth",
+    "Camera Lerp",
+    "Camera Tween",
+    "Camera Slerp",
     "Mouse Relative",
+    "Mouse Relative Smooth",
     "Mouse Absolute",
+    "Mouse Absolute Smooth",
+    "Mouse Move",
+    "Mouse API",
+    "Mouse Screen",
+    "Mouse Teleport",
+    "Mouse Relative + Camera",
+    "Mouse Hybrid",
+    "CFrame",
+    "CFrame LookAt",
+    "CFrame Rotation",
+    "CFrame Smooth",
+    "Viewport",
 }
 local SilentAimMethodOptions = {
     "Mouse Properties",
+    "Mouse",
+    "Mouse Hook",
+    "Mouse Target",
+    "Mouse Hit",
+    "Mouse X/Y",
+    "GetMouse",
     "Raycast",
+    "Raycast Params",
+    "Workspace Raycast",
+    "Ray",
+    "FindPartOnRay",
+    "Workspace FindPartOnRay",
+    "FindPartOnRayWithIgnoreList",
+    "Workspace FindPartOnRayWithIgnoreList",
+    "Namecall",
+    "Workspace Hook",
+    "Metatable Hook",
     "Both",
+    "Combined",
+    "All",
 }
 local AimPartOptions: {string} = {
     ClosestBodyPartOption,
@@ -392,6 +428,36 @@ local GetConfig = function()
             Decoded.Aimbot.TriggerBotEnabled = Decoded.Aimbot.TriggerBotEnabled == true
             Decoded.Aimbot.Wallcheck = Decoded.Aimbot.Wallcheck == true
             Decoded.Aimbot.StickyTarget = Decoded.Aimbot.StickyTarget == true
+            Decoded.Aimbot.ShowFov = Decoded.Aimbot.ShowFov == true
+            Decoded.Aimbot.Snaplines = Decoded.Aimbot.Snaplines == true
+            Decoded.Aimbot.SnaplineTeamColorEnabled = Decoded.Aimbot.SnaplineTeamColorEnabled == true
+            if (typeof(Decoded.Aimbot.FovColor) ~= "Color3") then
+                Decoded.Aimbot.FovColor = DefaultSettings.Aimbot.FovColor
+            end
+            if (type(Decoded.Aimbot.FovSize) ~= "number"
+                or Decoded.Aimbot.FovSize ~= Decoded.Aimbot.FovSize) then
+                Decoded.Aimbot.FovSize = DefaultSettings.Aimbot.FovSize
+            else
+                Decoded.Aimbot.FovSize = math.clamp(Decoded.Aimbot.FovSize, 1, 500)
+            end
+            if (type(Decoded.Aimbot.FovThickness) ~= "number"
+                or Decoded.Aimbot.FovThickness ~= Decoded.Aimbot.FovThickness) then
+                Decoded.Aimbot.FovThickness = DefaultSettings.Aimbot.FovThickness
+            else
+                Decoded.Aimbot.FovThickness = math.clamp(Decoded.Aimbot.FovThickness, 0.1, 10)
+            end
+            if (type(Decoded.Aimbot.FovTransparency) ~= "number"
+                or Decoded.Aimbot.FovTransparency ~= Decoded.Aimbot.FovTransparency) then
+                Decoded.Aimbot.FovTransparency = DefaultSettings.Aimbot.FovTransparency
+            else
+                Decoded.Aimbot.FovTransparency = math.clamp(Decoded.Aimbot.FovTransparency, 0, 1)
+            end
+            if (type(Decoded.Aimbot.Smoothness) ~= "number"
+                or Decoded.Aimbot.Smoothness ~= Decoded.Aimbot.Smoothness) then
+                Decoded.Aimbot.Smoothness = DefaultSettings.Aimbot.Smoothness
+            else
+                Decoded.Aimbot.Smoothness = math.clamp(Decoded.Aimbot.Smoothness, 1, 10)
+            end
             Decoded.Aimbot.AimbotHitChance = NormalizeHitChance(
                 Decoded.Aimbot.AimbotHitChance,
                 DefaultSettings.Aimbot.AimbotHitChance
@@ -540,7 +606,14 @@ local Settings = GetConfig();
 Settings.UIVisible = Settings.UIVisible ~= false
 
 local function saveSettings()
-    local Encoded = HttpService:JSONEncode(EncodeConfig(Settings))
+    local Encoded
+    local ConfigEncoded, ConfigEncodeError = pcall(function()
+        Encoded = HttpService:JSONEncode(EncodeConfig(Settings))
+    end)
+    if (not ConfigEncoded) then
+        warn("[fates] Could not encode settings: " .. tostring(ConfigEncodeError))
+        return
+    end
     local Success, ErrorMessage = pcall(writefile, "fates-esp.json", Encoded)
     if (not Success) then
         warn("[fates] Could not save settings: " .. tostring(ErrorMessage))
@@ -652,6 +725,24 @@ local NPCDrawings = {}
 local AimbotSettings = Settings.Aimbot
 local EspSettings = Settings.Esp
 local UniversalSettings = Settings.Universal
+
+local function IsTeamListed(List, Team)
+    if (not Team) then
+        return false
+    end
+    for _, ListedTeam in ipairs(List or {}) do
+        if (ListedTeam == Team) then
+            return true
+        end
+        if (type(ListedTeam) == "string" and ListedTeam == Team.Name) then
+            return true
+        end
+        if (typeof(ListedTeam) == "Instance" and ListedTeam.Name == Team.Name) then
+            return true
+        end
+    end
+    return false
+end
 
 local SkeletonR15Links = {
     {"Head", "UpperTorso"},
@@ -797,6 +888,9 @@ FOV.Thickness = AimbotSettings.FovThickness
 FOV.Transparency = AimbotSettings.FovTransparency
 FOV.Filled = false
 FOV.Radius = AimbotSettings.FovSize
+FOV.NumSides = 64
+FOV.ZIndex = 10
+FOV.Visible = false
 
 local Snaplines = Drawing.new("Line");
 Snaplines.Color = AimbotSettings.FovColor
@@ -1329,7 +1423,40 @@ local function IsSilentAimMethodEnabled(Method)
     local SelectedMethod = IsPlayerTarget
         and AimbotSettings.SilentAimMethod
         or UniversalSettings.NPCSilentAimMethod
-    return SelectedMethod == "Both" or SelectedMethod == Method
+    if (SelectedMethod == "All") then
+        return true
+    end
+    if (SelectedMethod == "Both" or SelectedMethod == "Combined") then
+        return Method == "Mouse Properties" or Method == "Raycast"
+    end
+    if (SelectedMethod == "Mouse Target"
+        or SelectedMethod == "Mouse Hit"
+        or SelectedMethod == "Mouse X/Y"
+        or SelectedMethod == "GetMouse"
+        or SelectedMethod == "Mouse"
+        or SelectedMethod == "Mouse Hook") then
+        return Method == "Mouse Properties"
+    end
+    if (SelectedMethod == "Ray"
+        or SelectedMethod == "Raycast Params"
+        or SelectedMethod == "Workspace Raycast") then
+        return Method == "Raycast"
+    end
+    if (SelectedMethod == "Workspace FindPartOnRay") then
+        return Method == "FindPartOnRay"
+    end
+    if (SelectedMethod == "Workspace FindPartOnRayWithIgnoreList") then
+        return Method == "FindPartOnRayWithIgnoreList"
+    end
+    if (SelectedMethod == "Namecall"
+        or SelectedMethod == "Workspace Hook"
+        or SelectedMethod == "Metatable Hook") then
+        return Method == "Mouse Properties"
+            or Method == "Raycast"
+            or Method == "FindPartOnRay"
+            or Method == "FindPartOnRayWithIgnoreList"
+    end
+    return SelectedMethod == Method
 end
 
 local function GetSilentAimWallbang()
@@ -1384,7 +1511,15 @@ local GetClosestPlayerAndRender = function()
     local NeedsSnaplineTarget = AimbotSettings.Snaplines and AimbotSettings.ShowFov
     local NeedsPlayerSilentAim = AimbotSettings.SilentAim
     local NeedsNPCSilentAim = UniversalSettings.NPCDetection and UniversalSettings.NPCSilentAim
-    MouseVector = Vector2new(Mouse.X, Mouse.Y + Inset);
+    local MouseX = Mouse and Mouse.X
+    local MouseY = Mouse and Mouse.Y
+    if (type(MouseX) ~= "number" or MouseX ~= MouseX
+        or type(MouseY) ~= "number" or MouseY ~= MouseY) then
+        local ViewportSize = CurrentCamera.ViewportSize
+        MouseVector = Vector2new(ViewportSize.X / 2, ViewportSize.Y / 2)
+    else
+        MouseVector = Vector2new(MouseX, MouseY + Inset)
+    end
     local ClosestAimbot = create(5);
     local StickyAimbotCandidate
     local ClosestSilentAim = create(3);
@@ -1393,7 +1528,11 @@ local GetClosestPlayerAndRender = function()
     Snaplines.Visible = false
     Snaplines.Color = AimbotSettings.FovColor
 
-    if (AimbotSettings.ShowFov or Locked) then
+    FOV.Color = AimbotSettings.FovColor
+    FOV.Thickness = AimbotSettings.FovThickness
+    FOV.Transparency = AimbotSettings.FovTransparency
+    FOV.Radius = AimbotSettings.FovSize
+    if (AimbotSettings.ShowFov) then
         FOV.Position = MouseVector
         FOV.Visible = true
     else
@@ -1453,7 +1592,7 @@ local GetClosestPlayerAndRender = function()
             local InRenderDistance = Vector3Magnitude <= EspSettings.RenderDistance
 
             if (NeedsPlayerAimbotTarget or NeedsSnaplineTarget or NeedsPlayerSilentAim)
-                and not Tfind(AimbotSettings.BlacklistedTeams, PlayerTeam) then
+                and not IsTeamListed(AimbotSettings.BlacklistedTeams, PlayerTeam) then
                 if (NeedsPlayerAimbotTarget or NeedsSnaplineTarget) then
                     local InFovRadius = ScreenDistance <= FOV.Radius
                     local AimbotCandidateDistance = GetTargetMethodDistance(
@@ -1514,7 +1653,7 @@ local GetClosestPlayerAndRender = function()
                 end
             end
 
-            if (UpdateEsp and InRenderDistance and Visible and not Tfind(EspSettings.BlacklistedTeams, PlayerTeam)) then
+            if (UpdateEsp and InRenderDistance and Visible and not IsTeamListed(EspSettings.BlacklistedTeams, PlayerTeam)) then
                 CharacterHumanoid = CharacterHumanoid or { Health = 0, MaxHealth = 0 };
                 PlayerDrawings.Text.Text = format("%s\n%s%s",
                         EspSettings.NamesEnabled and (EspSettings.DisplayNamesEnabled and Player.DisplayName or Player.Name) or "",
@@ -2030,9 +2169,39 @@ local RenderConnection = TrackConnection(RunService.RenderStepped, function()
         local Method = ClosestIsNPC
             and UniversalSettings.NPCAimbotMethod
             or AimbotSettings.AimbotMethod
-        if (Method == "Camera") then
+        if (Method == "Camera"
+            or Method == "Camera Instant"
+            or Method == "Camera Direct"
+            or Method == "Viewport") then
             CurrentCamera.CFrame = CFramenew(CurrentCamera.CFrame.Position, Aimlock.Position)
-        elseif (Method == "Mouse Relative") then
+        elseif (Method == "Camera Smooth"
+            or Method == "Camera Lerp"
+            or Method == "Camera Tween") then
+            local Smoothness = ClosestIsNPC
+                and UniversalSettings.NPCAimbotSmoothness
+                or AimbotSettings.Smoothness
+            local TargetCFrame = CFramenew(CurrentCamera.CFrame.Position, Aimlock.Position)
+            CurrentCamera.CFrame = CurrentCamera.CFrame:Lerp(TargetCFrame, math.clamp(1 / Smoothness, 0.05, 1))
+        elseif (Method == "Camera Slerp") then
+            local Smoothness = ClosestIsNPC
+                and UniversalSettings.NPCAimbotSmoothness
+                or AimbotSettings.Smoothness
+            local TargetCFrame = CFramenew(CurrentCamera.CFrame.Position, Aimlock.Position)
+            CurrentCamera.CFrame = CurrentCamera.CFrame:Lerp(TargetCFrame, math.clamp(1 / Smoothness, 0.05, 1))
+        elseif (Method == "CFrame"
+            or Method == "CFrame Rotation"
+            or Method == "CFrame LookAt") then
+            local Rotation = CFramenew(CurrentCamera.CFrame.Position, Aimlock.Position).Rotation
+            CurrentCamera.CFrame = CFramenew(CurrentCamera.CFrame.Position) * Rotation
+        elseif (Method == "CFrame Smooth") then
+            local Smoothness = ClosestIsNPC
+                and UniversalSettings.NPCAimbotSmoothness
+                or AimbotSettings.Smoothness
+            local TargetCFrame = CFramenew(CurrentCamera.CFrame.Position, Aimlock.Position)
+            local TargetRotation = TargetCFrame.Rotation
+            local SmoothRotation = CurrentCamera.CFrame.Rotation:Lerp(TargetRotation, math.clamp(1 / Smoothness, 0.05, 1))
+            CurrentCamera.CFrame = CFramenew(CurrentCamera.CFrame.Position) * SmoothRotation
+        elseif (Method == "Mouse Relative" or Method == "Mouse Relative Smooth") then
             local MouseMoveRelative = ExecutorEnv.mousemoverel or mousemoverel
             if (type(MouseMoveRelative) == "function") then
                 local Smoothness = ClosestIsNPC
@@ -2046,13 +2215,43 @@ local RenderConnection = TrackConnection(RunService.RenderStepped, function()
                 AimbotMethodWarnings[Method] = true
                 warn("[fates] Mouse Relative aim requires executor mousemoverel support.")
             end
-        elseif (Method == "Mouse Absolute") then
-            local MouseMoveAbsolute = ExecutorEnv.mousemoveabs or mousemoveabs
+        elseif (Method == "Mouse Absolute"
+            or Method == "Mouse Absolute Smooth"
+            or Method == "Mouse Screen"
+            or Method == "Mouse Teleport") then
+            local MouseMoveAbsolute = ExecutorEnv.mousemoveabs
+                or mousemoveabs
+                or (ExecutorEnv.mousemove and function(X, Y)
+                    ExecutorEnv.mousemove(X, Y)
+                end)
             if (type(MouseMoveAbsolute) == "function") then
                 MouseMoveAbsolute(Vector.X, Vector.Y)
             elseif (not AimbotMethodWarnings[Method]) then
                 AimbotMethodWarnings[Method] = true
-                warn("[fates] Mouse Absolute aim requires executor mousemoveabs support.")
+                warn("[fates] Mouse Absolute aim requires executor mousemoveabs or mousemove support.")
+            end
+        elseif (Method == "Mouse Move" or Method == "Mouse API") then
+            local MouseMove = ExecutorEnv.mousemove
+                or ExecutorEnv.mousemoveabs
+            if (type(MouseMove) == "function") then
+                MouseMove(Vector.X, Vector.Y)
+            elseif (not AimbotMethodWarnings[Method]) then
+                AimbotMethodWarnings[Method] = true
+                warn("[fates] Mouse Move aim requires executor mousemove or mousemoveabs support.")
+            end
+        elseif (Method == "Mouse Relative + Camera" or Method == "Mouse Hybrid") then
+            local MouseMoveRelative = ExecutorEnv.mousemoverel or mousemoverel
+            if (type(MouseMoveRelative) == "function") then
+                local Smoothness = ClosestIsNPC
+                    and UniversalSettings.NPCAimbotSmoothness
+                    or AimbotSettings.Smoothness
+                MouseMoveRelative(
+                    (Vector.X - MouseVector.X) / Smoothness,
+                    (Vector.Y - MouseVector.Y) / Smoothness
+                )
+            else
+                local TargetCFrame = CFramenew(CurrentCamera.CFrame.Position, Aimlock.Position)
+                CurrentCamera.CFrame = TargetCFrame
             end
         end
     end
@@ -2179,6 +2378,78 @@ HookedFunctions.Raycast = {Workspace, Workspace.Raycast, function(...)
     return OldRaycast(...)
 end};
 
+local function GetLegacyWorkspaceMethod(Name)
+    return (Workspace :: any)[Name]
+end
+
+local FindPartOnRayMethod = GetLegacyWorkspaceMethod("FindPartOnRay")
+if (type(FindPartOnRayMethod) == "function") then
+    HookedFunctions.FindPartOnRay = {Workspace, FindPartOnRayMethod, function(...)
+        local OldFindPartOnRay = HookedFunctions.FindPartOnRay[4]
+        if (not FatesRun.Active) then
+            return OldFindPartOnRay(...)
+        end
+        local World = ...
+        local SilentAimPart = GetSilentAimPart()
+        if (World == Workspace
+            and SilentAimPart
+            and SilentAimCharacter
+            and IsSilentAimEnabled()
+            and IsSilentAimMethodEnabled("FindPartOnRay")
+            and not checkcaller()
+            and PassesHitChance(GetSilentAimHitChance())) then
+            local Parts = GetPartsObscuringTarget(
+                CurrentCamera,
+                {CurrentCamera.CFrame.Position, SilentAimPart.Position},
+                {LocalPlayer.Character, SilentAimCharacter}
+            )
+            if (#Parts == 0 or GetSilentAimWallbang()) then
+                local TargetPosition = SilentAimPart.Position
+                    + Vector3new(random(1, 10), random(1, 10), random(1, 10)) / 10
+                return SilentAimPart, TargetPosition
+            end
+        end
+        return OldFindPartOnRay(...)
+    end}
+end
+
+local FindPartOnRayWithIgnoreListMethod =
+    GetLegacyWorkspaceMethod("FindPartOnRayWithIgnoreList")
+if (type(FindPartOnRayWithIgnoreListMethod) == "function") then
+    HookedFunctions.FindPartOnRayWithIgnoreList = {
+        Workspace,
+        FindPartOnRayWithIgnoreListMethod,
+        function(...)
+            local OldFindPartOnRayWithIgnoreList =
+                HookedFunctions.FindPartOnRayWithIgnoreList[4]
+            if (not FatesRun.Active) then
+                return OldFindPartOnRayWithIgnoreList(...)
+            end
+            local World = ...
+            local SilentAimPart = GetSilentAimPart()
+            if (World == Workspace
+                and SilentAimPart
+                and SilentAimCharacter
+                and IsSilentAimEnabled()
+                and IsSilentAimMethodEnabled("FindPartOnRayWithIgnoreList")
+                and not checkcaller()
+                and PassesHitChance(GetSilentAimHitChance())) then
+                local Parts = GetPartsObscuringTarget(
+                    CurrentCamera,
+                    {CurrentCamera.CFrame.Position, SilentAimPart.Position},
+                    {LocalPlayer.Character, SilentAimCharacter}
+                )
+                if (#Parts == 0 or GetSilentAimWallbang()) then
+                    local TargetPosition = SilentAimPart.Position
+                        + Vector3new(random(1, 10), random(1, 10), random(1, 10)) / 10
+                    return SilentAimPart, TargetPosition
+                end
+            end
+            return OldFindPartOnRayWithIgnoreList(...)
+        end
+    }
+end
+
 for _, Function in pairs(HookedFunctions) do
     Function[4] = hookfunction(Function[2], Function[3]);
 end
@@ -2213,22 +2484,28 @@ end
 
 EspSettingsUI.Toggle("Show Names", EspSettings.NamesEnabled, function(Callback)
     EspSettings.NamesEnabled = Callback
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Display Names", EspSettings.DisplayNamesEnabled, function(Callback)
     EspSettings.DisplayNamesEnabled = Callback
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Show Health", EspSettings.HealthEnabled, function(Callback)
     EspSettings.HealthEnabled = Callback
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Health Bar", EspSettings.HealthBarEnabled, function(Callback)
     EspSettings.HealthBarEnabled = Callback
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Show Distance", EspSettings.DistanceEnabled, function(Callback)
     EspSettings.DistanceEnabled = Callback
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Box Esp", EspSettings.BoxEsp, function(Callback)
     EspSettings.BoxEsp = Callback
     SetProperties({ Box = { Visible = Callback } });
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Chams", EspSettings.ChamsEnabled, function(Callback)
     EspSettings.ChamsEnabled = Callback
@@ -2262,53 +2539,70 @@ EspSettingsUI.Slider("Render Distance", {
     Step = 10,
 }, function(Callback)
     EspSettings.RenderDistance = math.max(1000, Callback)
+    saveSettings()
 end);
 EspSettingsUI.Slider("Esp Size", { Min = 0, Max = 30, Default = EspSettings.Size, Step = 1}, function(Callback)
     EspSettings.Size = Callback
     SetProperties({ Text = { Size = Callback } });
+    saveSettings()
 end);
 EspSettingsUI.ColorPicker("Esp Color", EspSettings.Color, function(Callback)
     EspSettings.TeamColors = false
     EspSettings.Color = Callback
     SetProperties({ Box = { Color = Callback }, Text = { Color = Callback }, Tracer = { Color = Callback } });
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Team Colors", EspSettings.TeamColors, function(Callback)
     EspSettings.TeamColors = Callback
     if (not Callback) then
         SetProperties({ Tracer = { Color = EspSettings.Color }; Box = { Color = EspSettings.Color }; Text = { Color = EspSettings.Color }  })
     end
+    saveSettings()
 end);
 EspSettingsUI.Dropdown("Teams", {"Allies", "Enemies", "All"}, function(Callback)
     table.clear(EspSettings.BlacklistedTeams);
     if (Callback == "Enemies") then
-        table.insert(EspSettings.BlacklistedTeams, LocalPlayer.Team);
+        if (LocalPlayer.Team) then
+            table.insert(EspSettings.BlacklistedTeams, LocalPlayer.Team.Name);
+        end
     end
     if (Callback == "Allies") then
         local AllTeams = Teams:GetTeams();
-        table.remove(AllTeams, table.find(AllTeams, LocalPlayer.Team));
-        EspSettings.BlacklistedTeams = AllTeams
+        EspSettings.BlacklistedTeams = {}
+        for _, Team in ipairs(AllTeams) do
+            if (Team ~= LocalPlayer.Team) then
+                table.insert(EspSettings.BlacklistedTeams, Team.Name)
+            end
+        end
     end
+    saveSettings()
+    saveSettings()
 end);
 EspSettingsUI.Toggle("Enable Tracers", EspSettings.TracersEnabled, function(Callback)
     EspSettings.TracersEnabled = Callback
     SetProperties({ Tracer = { Visible = Callback } });
+    saveSettings()
 end);
 EspSettingsUI.Dropdown("Tracer To", {"Head", "Torso"}, function(Callback)
     EspSettings.TracerTo = Callback
+    saveSettings()
 end);
 EspSettingsUI.Dropdown("Tracer From", {"Top", "Bottom", "Left", "Right"}, function(Callback)
     local ViewportSize = CurrentCamera.ViewportSize
     local From = Callback == "Top" and Vector2new(ViewportSize.X / 2, ViewportSize.Y - ViewportSize.Y) or Callback == "Bottom" and Vector2new(ViewportSize.X / 2, ViewportSize.Y) or Callback == "Left" and Vector2new(ViewportSize.X - ViewportSize.X, ViewportSize.Y / 2) or Callback == "Right" and Vector2new(ViewportSize.X, ViewportSize.Y / 2);
     EspSettings.TracerFrom = From
     SetProperties({ Tracer = { From = From } });
+    saveSettings()
 end);
 EspSettingsUI.Slider("Tracer Transparency", {Min = 0, Max = 1, Default = EspSettings.TracerTrancparency, Step = .1}, function(Callback)
     EspSettings.TracerTrancparency = Callback
     SetProperties({ Tracer = { Transparency = Callback } });
+    saveSettings()
 end);
 EspSettingsUI.Slider("Tracer Thickness", {Min = 0, Max = 5, Default = EspSettings.TracerThickness, Step = .1}, function(Callback)
     EspSettings.TracerThickness = Callback
     SetProperties({ Tracer = { Thickness = Callback } });
+    saveSettings()
 end);
 
 PlayerSilentAimSection.Toggle("Silent Aim", AimbotSettings.SilentAim, function(Callback)
@@ -2344,6 +2638,7 @@ AimbotUI.Toggle("Aimbot (M2)", AimbotSettings.Enabled, function(Callback)
         StickyAimbotTarget = nil
         table.clear(AimbotChanceResults)
     end
+    saveSettings()
 end);
 AimbotUI.Dropdown("Method", AimbotMethodOptions, function(Callback)
     AimbotSettings.AimbotMethod = Callback
@@ -2358,10 +2653,22 @@ AimbotUI.ColorPicker("Fov Color", AimbotSettings.FovColor, function(Callback)
     AimbotSettings.FovColor = Callback
     FOV.Color = Callback
     Snaplines.Color = Callback
+    saveSettings()
 end);
 AimbotUI.Slider("Fov Size", {Min = 1, Max = 500, Default = AimbotSettings.FovSize, Step = 1}, function(Callback)
     AimbotSettings.FovSize = Callback
     FOV.Radius = Callback
+    saveSettings()
+end);
+AimbotUI.Slider("Fov Thickness", {Min = 0.1, Max = 10, Default = AimbotSettings.FovThickness, Step = 0.1}, function(Callback)
+    AimbotSettings.FovThickness = Callback
+    FOV.Thickness = Callback
+    saveSettings()
+end);
+AimbotUI.Slider("Fov Transparency", {Min = 0, Max = 1, Default = AimbotSettings.FovTransparency, Step = 0.1}, function(Callback)
+    AimbotSettings.FovTransparency = Callback
+    FOV.Transparency = Callback
+    saveSettings()
 end);
 AimbotUI.Slider("Aimbot Hit Chance", {
     Min = 0, Max = 100, Default = AimbotSettings.AimbotHitChance, Step = 1
@@ -2372,6 +2679,7 @@ AimbotUI.Slider("Aimbot Hit Chance", {
 end);
 AimbotUI.Dropdown("Target Part", AimPartOptions, function(Callback)
     AimbotSettings.Aimlock = Callback
+    saveSettings()
 end);
 AimbotUI.Dropdown("Target Method", TargetMethodOptions, function(Callback)
     AimbotSettings.AimbotTargetMethod = Callback
@@ -2390,35 +2698,48 @@ AimbotUI.Toggle("Sticky Target", AimbotSettings.StickyTarget, function(Callback)
 end);
 AimbotUI.Slider("Aimbot Smoothness", {Min = 1, Max = 10, Default = AimbotSettings.Smoothness, Step = .5}, function(Callback)
     AimbotSettings.Smoothness = Callback
+    saveSettings()
 end);
 local sortTeams = function(Callback)
     table.clear(AimbotSettings.BlacklistedTeams);
     if (Callback == "Enemies") then
-        table.insert(AimbotSettings.BlacklistedTeams, LocalPlayer.Team);
+        if (LocalPlayer.Team) then
+            table.insert(AimbotSettings.BlacklistedTeams, LocalPlayer.Team.Name);
+        end
     end
     if (Callback == "Allies") then
         local AllTeams = Teams:GetTeams();
-        table.remove(AllTeams, table.find(AllTeams, LocalPlayer.Team));
-        AimbotSettings.BlacklistedTeams = AllTeams
+        AimbotSettings.BlacklistedTeams = {}
+        for _, Team in ipairs(AllTeams) do
+            if (Team ~= LocalPlayer.Team) then
+                table.insert(AimbotSettings.BlacklistedTeams, Team.Name)
+            end
+        end
     end
+    saveSettings()
 end
 AimbotUI.Dropdown("Team Target", {"Allies", "Enemies", "All"}, sortTeams);
 sortTeams("Enemies");
 AimbotUI.Toggle("Enable Snaplines", AimbotSettings.Snaplines, function(Callback)
     AimbotSettings.Snaplines = Callback
+    saveSettings()
 end);
 AimbotUI.Toggle("Team Color When Shootable", AimbotSettings.SnaplineTeamColorEnabled, function(Callback)
     AimbotSettings.SnaplineTeamColorEnabled = Callback
+    saveSettings()
 end);
 TriggerBotUI.Toggle("Enable Trigger Bot", AimbotSettings.TriggerBotEnabled, function(Callback)
     AimbotSettings.TriggerBotEnabled = Callback
     TriggerBotNextShot = 0
+    saveSettings()
 end);
 TriggerBotUI.Dropdown("Method", {"Within FOV", "On Target"}, function(Callback)
     AimbotSettings.TriggerBotMethod = Callback
+    saveSettings()
 end);
 TriggerBotUI.Dropdown("Target", {"Allies", "Enemies", "All"}, function(Callback)
     AimbotSettings.TriggerBotTarget = Callback
+    saveSettings()
 end);
 
 local function EnsureNPCDetection()
